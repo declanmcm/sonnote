@@ -49,11 +49,8 @@ VulkanRenderer::~VulkanRenderer() {
     vkDeviceWaitIdle(device);
     textRenderer.destroy();
     destroyTransientQuadBuffer();
-    if (hasSpectrogram) {
-        vkDestroyImageView(device, spectroView, nullptr);
-        vkDestroyImage(device, spectroImage, nullptr);
-        vkFreeMemory(device, spectroMemory, nullptr);
-    }
+    for (int id = 0; id < (int)spectroTex.size(); id++) destroySpectrogram(id);
+    freeSpectroStaging();
     vkDestroyPipeline(device, spectroPipeline, nullptr);
     vkDestroyPipelineLayout(device, spectroPipelineLayout, nullptr);
     vkDestroyDescriptorPool(device, spectroDescPool, nullptr);
@@ -99,11 +96,11 @@ void VulkanRenderer::createSpectrogramPipeline()
     if (vkCreateDescriptorSetLayout(device, &li, nullptr, &spectroSetLayout) != VK_SUCCESS)
         throw std::runtime_error("spectroSetLayout failed");
 
-    // Pipeline layout includes descriptor set + push constants for uvRect
+    // Pipeline layout: descriptor set + push constants for the fragment params
     VkPushConstantRange pc{};
-    pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pc.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pc.offset = 0;
-    pc.size = sizeof(float) * 4; // vec4 uvRect
+    pc.size = sizeof(float) * 4; // vec4 params
 
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
@@ -162,10 +159,16 @@ void VulkanRenderer::createSpectrogramPipeline()
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    // Blend: you likely want it somewhat subtle; simplest: no blend
+    // Drawn over the canvas: alpha blended, so the quiet parts let the grid through
     VkPipelineColorBlendAttachmentState cba{};
     cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
-    cba.blendEnable = VK_FALSE;
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
 
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
@@ -200,26 +203,19 @@ void VulkanRenderer::createSpectrogramPipeline()
     vkDestroyShaderModule(device, vert, nullptr);
     vkDestroyShaderModule(device, frag, nullptr);
 
-    // Descriptor pool for 1 combined image sampler
+    // Descriptor pool: a set per spectrogram texture
     VkDescriptorPoolSize ps{};
     ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    ps.descriptorCount = 1;
+    ps.descriptorCount = MAX_SPECTROGRAMS;
 
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.maxSets = 1;
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dp.maxSets = MAX_SPECTROGRAMS;
     dp.poolSizeCount = 1;
     dp.pPoolSizes = &ps;
 
     if (vkCreateDescriptorPool(device, &dp, nullptr, &spectroDescPool) != VK_SUCCESS)
         throw std::runtime_error("spectroDescPool failed");
-
-    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    da.descriptorPool = spectroDescPool;
-    da.descriptorSetCount = 1;
-    da.pSetLayouts = &spectroSetLayout;
-
-    if (vkAllocateDescriptorSets(device, &da, &spectroDescSet) != VK_SUCCESS)
-        throw std::runtime_error("spectroDescSet alloc failed");
 
     // Sampler
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -233,87 +229,138 @@ void VulkanRenderer::createSpectrogramPipeline()
         throw std::runtime_error("spectroSampler failed");
 }
 
-void VulkanRenderer::uploadSpectrogramR8(const uint8_t* data, int w, int h)
+uint32_t VulkanRenderer::maxTextureSize() const
 {
-    // Destroy previous if any
-    if (hasSpectrogram) {
-        vkDeviceWaitIdle(device);
-        vkDestroyImageView(device, spectroView, nullptr);
-        vkDestroyImage(device, spectroImage, nullptr);
-        vkFreeMemory(device, spectroMemory, nullptr);
-        hasSpectrogram = false;
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physicalDevice, &props);
+    return props.limits.maxImageDimension2D;
+}
+
+// A barrier between the layouts a spectrogram texture goes through
+static void spectroBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to)
+{
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkPipelineStageFlags src, dst;
+    if (to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        b.srcAccessMask = from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        src = from == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                                : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    } else {   // TRANSFER_DST -> SHADER_READ_ONLY
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        src = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dst = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     }
+    vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
 
-    spectroW = w;
-    spectroH = h;
+int VulkanRenderer::createSpectrogram(int w, int h)
+{
+    if (w <= 0 || h <= 0) return -1;
+    int id = 0;
+    while (id < (int)spectroTex.size() && spectroTex[id].image) id++;
+    if (id == MAX_SPECTROGRAMS) return -1;
+    if (id == (int)spectroTex.size()) spectroTex.emplace_back();
+    SpectroTex& t = spectroTex[id];
+    t.w = w;
+    t.h = h;
 
-    // Create GPU image
-    createImage2D(
-        w, h,
-        VK_FORMAT_R8_UNORM,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        spectroImage,
-        spectroMemory
-    );
-    spectroView = createImageView2D(spectroImage, VK_FORMAT_R8_UNORM);
+    createImage2D(w, h, VK_FORMAT_R8_UNORM,
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, t.image, t.memory);
+    t.view = createImageView2D(t.image, VK_FORMAT_R8_UNORM);
 
-    // Create staging buffer
-    VkDeviceSize size = (VkDeviceSize)w * (VkDeviceSize)h;
-    VkBuffer staging{};
-    VkDeviceMemory stagingMem{};
-    void* mapped = nullptr;
-    createVulkanBuffer(device, physicalDevice, size,
-                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 staging, stagingMem, &mapped);
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = spectroDescPool;
+    da.descriptorSetCount = 1;
+    da.pSetLayouts = &spectroSetLayout;
+    if (vkAllocateDescriptorSets(device, &da, &t.set) != VK_SUCCESS)
+        throw std::runtime_error("spectrogram descriptor set alloc failed");
 
-    memcpy(mapped, data, (size_t)size);
-    vkUnmapMemory(device, stagingMem);
-
-    // Copy
-    transitionImageLayout(spectroImage, VK_FORMAT_R8_UNORM,
-                          VK_IMAGE_LAYOUT_UNDEFINED,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-    copyBufferToImage(staging, spectroImage, w, h);
-
-    transitionImageLayout(spectroImage, VK_FORMAT_R8_UNORM,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-    vkDestroyBuffer(device, staging, nullptr);
-    vkFreeMemory(device, stagingMem, nullptr);
-
-    // Update descriptor set
-    VkDescriptorImageInfo ii{};
-    ii.sampler = spectroSampler;
-    ii.imageView = spectroView;
-    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
+    VkDescriptorImageInfo ii{spectroSampler, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet wds{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wds.dstSet = spectroDescSet;
+    wds.dstSet = t.set;
     wds.dstBinding = 0;
     wds.descriptorCount = 1;
     wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wds.pImageInfo = &ii;
-
-    auto require = [](bool ok, const char* msg){
-        if (!ok) { fprintf(stderr, "SPECTRO ASSERT: %s\n", msg); abort(); }
-    };
-
-    require(device != VK_NULL_HANDLE, "device null");
-    require(spectroDescSet != VK_NULL_HANDLE, "spectroDescSet null (not allocated?)");
-    require(spectroSampler != VK_NULL_HANDLE, "spectroSampler null (not created?)");
-    require(spectroView != VK_NULL_HANDLE, "spectroView null (view creation failed?)");
-    require(spectroPipelineLayout != VK_NULL_HANDLE, "spectroPipelineLayout null");
-
     vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
 
-    hasSpectrogram = true;
+    // Cleared to zero, ready to sample
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = beginSingleTimeCommands(device, graphicsFamily, pool);
+    spectroBarrier(cmd, t.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearColorValue zero{};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    spectroBarrier(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    endSingleTimeCommands(device, cmd, graphicsQueue, pool);
+    return id;
 }
 
+void VulkanRenderer::freeSpectroStaging()
+{
+    if (!spectroStaging) return;
+    vkUnmapMemory(device, spectroStagingMem);
+    vkDestroyBuffer(device, spectroStaging, nullptr);
+    vkFreeMemory(device, spectroStagingMem, nullptr);
+    spectroStaging = VK_NULL_HANDLE;
+    spectroStagingMem = VK_NULL_HANDLE;
+    spectroStagingMapped = nullptr;
+    spectroStagingSize = 0;
+}
 
+void VulkanRenderer::updateSpectrogram(int id, int x, int w, const uint8_t* data, size_t pitch)
+{
+    if (id < 0 || id >= (int)spectroTex.size() || !spectroTex[id].image) return;
+    SpectroTex& t = spectroTex[id];
+    x = std::max(x, 0);
+    w = std::min(w, t.w - x);
+    if (w <= 0) return;
 
+    // Rows packed w bytes apart
+    VkDeviceSize size = (VkDeviceSize)w * t.h;
+    if (size > spectroStagingSize) {
+        freeSpectroStaging();
+        VkDeviceSize cap = std::max<VkDeviceSize>(size, 1 << 20);
+        createVulkanBuffer(device, physicalDevice, cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                           spectroStaging, spectroStagingMem, &spectroStagingMapped);
+        spectroStagingSize = cap;
+    }
+    uint8_t* dst = (uint8_t*)spectroStagingMapped;
+    for (int r = 0; r < t.h; r++) memcpy(dst + (size_t)r * w, data + (size_t)r * pitch, (size_t)w);
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = beginSingleTimeCommands(device, graphicsFamily, pool);
+    spectroBarrier(cmd, t.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {x, 0, 0};
+    region.imageExtent = {(uint32_t)w, (uint32_t)t.h, 1};
+    vkCmdCopyBufferToImage(cmd, spectroStaging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    spectroBarrier(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    endSingleTimeCommands(device, cmd, graphicsQueue, pool);
+}
+
+void VulkanRenderer::destroySpectrogram(int id)
+{
+    if (id < 0 || id >= (int)spectroTex.size() || !spectroTex[id].image) return;
+    vkDeviceWaitIdle(device);
+    SpectroTex& t = spectroTex[id];
+    vkFreeDescriptorSets(device, spectroDescPool, 1, &t.set);
+    vkDestroyImageView(device, t.view, nullptr);
+    vkDestroyImage(device, t.image, nullptr);
+    vkFreeMemory(device, t.memory, nullptr);
+    t = {};
+}
 
 void VulkanRenderer::addText(const char* text, float x, float y, float scale, const glm::vec4& colour) {
     texts.emplace_back(text, x, y, scale, colour);
@@ -380,17 +427,22 @@ void VulkanRenderer::drawFrame(uint32_t canvasX, uint32_t canvasY, uint32_t canv
     // printf("x, y: (%f, %f, %f, %f)\n", x0, x1, y0, y1);
     // printf("canvas: (%d, %d, %d,%d)\n", canvasX, canvasY, canvasW, canvasH);
 
-    // CPU geometry
-    Vertex blackQuad[6] = {
-        {{x0, y0}, {0,0,0}},
-        {{x1, y0}, {0,0,0}},
-        {{x1, y1}, {0,0,0}},
-        {{x1, y1}, {0,0,0}},
-        {{x0, y1}, {0,0,0}},
-        {{x0, y0}, {0,0,0}},
-    };
+    (void)x0; (void)x1; (void)y0; (void)y1;
 
-    updateTransientVertexBuffer(blackQuad, sizeof(blackQuad));
+    // The spectrogram quads, six vertices each; texture coordinates go in the colour
+    {
+        std::vector<Vertex> quads;
+        quads.reserve(spectroQuads.size() * 6);
+        for (const SpectroQuad& q : spectroQuads) {
+            float ax = normaliseX(q.x0), bx = normaliseX(q.x1);
+            float ay = normaliseY(q.y0), by = normaliseY(q.y1);
+            quads.insert(quads.end(), {
+                {{ax, ay}, {q.u0, q.v0, 0}}, {{bx, ay}, {q.u1, q.v0, 0}}, {{bx, by}, {q.u1, q.v1, 0}},
+                {{bx, by}, {q.u1, q.v1, 0}}, {{ax, by}, {q.u0, q.v1, 0}}, {{ax, ay}, {q.u0, q.v0, 0}},
+            });
+        }
+        if (!quads.empty()) updateTransientVertexBuffer(quads.data(), quads.size() * sizeof(Vertex));
+    }
     VkBuffer buffers[] = { transientQuadBuffer };
     VkDeviceSize offsets[] = {0};
 
@@ -435,49 +487,31 @@ void VulkanRenderer::drawFrame(uint32_t canvasX, uint32_t canvasY, uint32_t canv
         size_t vEnd   = (L + 1 < layerCount) ? std::min(starts[L + 1].vertex, vertices.size())
                                              : vertices.size();
 
-        if (L == 0) {
-            // First 12 vertices go underneath the spectrogram, as before
-            size_t split = std::min<size_t>(12, vEnd);
-            drawRects(vBegin, split);
+        // Spectrogram quads go between the rects added before and after their mark
+        const bool lastLayer = L + 1 == layerCount;
+        size_t drawn = vBegin;
+        for (size_t qi = 0; qi < spectroQuads.size(); qi++) {
+            const SpectroQuad& q = spectroQuads[qi];
+            if (q.mark < vBegin || (q.mark >= vEnd && !lastLayer)) continue;
+            size_t split = std::min(q.mark, vEnd);
+            drawRects(drawn, split);
+            drawn = std::max(drawn, split);
 
-            if (hasSpectrogram) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, spectroPipeline);
-                vkCmdBindDescriptorSets(
-                    cmd,
-                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    spectroPipelineLayout,
-                    0, 1, &spectroDescSet,
-                    0, nullptr
-                );
-
-                // float u0 = viewStartSeconds / totalDurationSeconds;
-                // float u1 = viewEndSeconds   / totalDurationSeconds;
-                float u0 = 0.0;
-                float u1 = 1.0;
-                float uvRect[4] = { u0, 0.0f, u1, 1.0f };
-
-                vkCmdPushConstants(
-                    cmd,
-                    spectroPipelineLayout,
-                    VK_SHADER_STAGE_VERTEX_BIT,
-                    0,
-                    sizeof(uvRect),
-                    uvRect
-                );
-
-                // reuse same quad geometry
-                vkCmdBindVertexBuffers(cmd, 0, 1, buffers, offsets);
-                vkCmdDraw(cmd, 6, 1, 0, 0);
-            }
-
-            drawRects(split, vEnd);
-        } else {
-            drawRects(vBegin, vEnd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, spectroPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, spectroPipelineLayout,
+                                    0, 1, &spectroTex[q.tex].set, 0, nullptr);
+            float params[4] = { q.opacity, 0.0f, 0.0f, 0.0f };
+            vkCmdPushConstants(cmd, spectroPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(params), params);
+            vkCmdBindVertexBuffers(cmd, 0, 1, buffers, offsets);
+            vkCmdDraw(cmd, 6, 1, (uint32_t)(qi * 6), 0);
         }
+        drawRects(drawn, vEnd);
 
         textRenderer.drawStaged(cmd, textVertStart[L], textVertStart[L + 1] - textVertStart[L]);
     }
     layerStarts.clear();
+    spectroQuads.clear();   // set again by the next frame's drawing
 
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);

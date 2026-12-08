@@ -201,6 +201,10 @@ bool PdHost::loadFile(Slot& s, const std::string& file, bool visible) {
     s.canvas = "pd-" + base;
     s.handle = h;
     s.dz = libpd_getdollarzero(h);
+    std::snprintf(s.rNote, sizeof s.rNote, "%d-note", s.dz);
+    std::snprintf(s.rGain, sizeof s.rGain, "%d-gain", s.dz);
+    std::snprintf(s.rHit,  sizeof s.rHit,  "%d-hit",  s.dz);
+    std::snprintf(s.rIn,   sizeof s.rIn,   "%d-in",   s.dz);
     if (s.gui && !visible) sendVis(s.canvas, false);
     // A new patch starts with no voices playing and gets every parameter
     s.voices = {};
@@ -444,9 +448,7 @@ void PdHost::setPlaying(bool on)    { playing.set(on ? 1.0f : 0.0f); }
 void PdHost::setRefFreq(float hz)   { refFreq.set(hz); }
 
 void PdHost::sendGain(Slot& s, int slot) {
-    char recv[32];
-    std::snprintf(recv, sizeof recv, "%d-gain", s.dz);
-    libpd_float(recv, gain[slot].value);   // ignored if the patch has no [r $0-gain]
+    libpd_float(s.rGain, gain[slot].value);   // ignored if the patch has no [r $0-gain]
 }
 
 void PdHost::sendParams() {
@@ -504,15 +506,13 @@ void PdHost::request(const NoteMsg& m) {
 }
 
 void PdHost::sendNote(Slot& s, int voice, float freq, float vel, uint32_t id, float noteGain) {
-    char recv[32];
-    std::snprintf(recv, sizeof recv, "%d-note", s.dz);
     libpd_start_message(5);
     libpd_add_float((float)voice);
     libpd_add_float(freq);
     libpd_add_float(vel);
     libpd_add_float((float)id);
     libpd_add_float(noteGain);
-    if (libpd_finish_list(recv) != 0) diag.sendFails++;   // no [r $0-note] in the patch
+    if (libpd_finish_list(s.rNote) != 0) diag.sendFails++;   // no [r $0-note] in the patch
     if (vel > 0.0f) diag.notesOn++; else diag.notesOff++;
 }
 
@@ -555,9 +555,7 @@ void PdHost::execute(const NoteMsg& m) {
         if (m.slot < 0 || m.slot >= SLOTS || !slots[m.slot].dz) return;
         Slot& s = slots[m.slot];
         bind(s);
-        char recv[32];
-        std::snprintf(recv, sizeof recv, "%d-hit", s.dz);
-        if (libpd_float(recv, m.vel) != 0) diag.sendFails++;   // no [r $0-hit] in the patch
+        if (libpd_float(s.rHit, m.vel) != 0) diag.sendFails++;   // no [r $0-hit] in the patch
         else diag.hits++;
         return;
     }
@@ -605,9 +603,7 @@ void PdHost::render(int slot, const float* in, float* l, float* r, int n) {
             // ([tabreceive~] replays the table every tick, so once the input
             // stops it's cleared once rather than left looping.)
             if (s.hasInput || s.tableLive) {
-                char name[32];
-                std::snprintf(name, sizeof name, "%d-in", s.dz);
-                libpd_write_array(name, 0, s.in, 64);   // fails harmlessly without the table
+                libpd_write_array(s.rIn, 0, s.in, 64);   // fails harmlessly without the table
                 std::fill(std::begin(s.in), std::end(s.in), 0.0f);
                 s.tableLive = s.hasInput;
                 s.hasInput = false;

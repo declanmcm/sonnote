@@ -7,7 +7,15 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sched.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <time.h>
+#include <cerrno>
+#include <thread>
 #include <iostream>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <fftw3.h>
 #include <complex>
 #include "audio_engine.hpp"
@@ -37,17 +45,19 @@ AudioEngine::AudioEngine() {
     mlockall(MCL_CURRENT | MCL_FUTURE);
     for (auto& g : trackGain) g = 1.0f;
     mixGain.fill(1.0f);
+    laneGain.fill(-1.0f);
     for (auto& a : trackAudible) a = true;
     for (auto& m : trackMonitor) m = false;
     recRing.assign(REC_RING, 0.0f);
     busData.assign((size_t)MAX_TRACKS * 2 * MAX_BLOCK, 0.0f);
     clipInData.assign((size_t)MAX_TRACKS * MAX_BLOCK, 0.0f);
     metroBuf.assign(MAX_BLOCK, 0.0f);
-    fxScratch.assign(2 * MAX_BLOCK, 0.0f);
+    fxScratch.assign((size_t)MAX_TRACKS * 2 * MAX_BLOCK, 0.0f);
 }
 
 AudioEngine::~AudioEngine() {
-    stop();
+    stop();          // JACK's workers, after its callbacks have stopped
+    stopWorkers();   // offline ones
     munlockall();
 }
 
@@ -110,6 +120,7 @@ int jackProcess(jack_nframes_t nframes, void* arg)
       printf("none\n");
     }*/
 
+    engine->noteAudioPriority();
     engine->processAudio(outL, outR, input, nframes);
 
     return 0;
@@ -183,6 +194,8 @@ bool AudioEngine::start() {
         return false;
     }
 
+    startWorkers();
+
     const char** ports;
 
     // Connect L
@@ -216,6 +229,29 @@ bool AudioEngine::start() {
 
 
 // ======================================================
+// ======================= LATENCY =======================
+// ======================================================
+
+uint32_t AudioEngine::bufferSize() const {
+    return jack && jack->client ? jack_get_buffer_size(jack->client) : 0;
+}
+
+bool AudioEngine::setBufferSize(uint32_t frames) {
+    if (!jack || !jack->client || frames == 0) return false;
+    // PipeWire applies it a cycle or two later, so bufferSize() can still
+    // give the old size straight after this returns.
+    return jack_set_buffer_size(jack->client, frames) == 0;
+}
+
+uint32_t AudioEngine::roundTripLatency() const {
+    if (!jack || !jack->client) return 0;
+    jack_latency_range_t out{}, in{};
+    jack_port_get_latency_range(jack->outL, JackPlaybackLatency, &out);
+    if (jack->in) jack_port_get_latency_range(jack->in, JackCaptureLatency, &in);
+    return out.max + in.max;
+}
+
+// ======================================================
 // ======================== STOP =========================
 // ======================================================
 
@@ -223,6 +259,11 @@ void AudioEngine::stop() {
     if (!jack) return;
 
     if (jack->client) {
+        // No more callbacks first: the audio thread waits on the workers, so
+        // they can't go while it might be running. They were made through
+        // the client, so they go before it closes.
+        jack_deactivate(jack->client);
+        stopWorkers();
         jack_client_close(jack->client);
     }
 
@@ -402,7 +443,6 @@ void AudioEngine::toggleTuner() {
 
 void AudioEngine::applyMessages() {
     Message msg;
-    std::fflush(stdout);
     adoptTempoMap();
     while (messageQueue.pop(msg)) {
         switch (msg.type) {
@@ -419,7 +459,6 @@ void AudioEngine::applyMessages() {
                 for (auto& o : percOffs) o.active = false;
             }
             autoEpoch++;
-            std::fflush(stdout);
             break;
 
         case MessageType::SetFrequency:
@@ -460,6 +499,7 @@ void AudioEngine::applyMessages() {
             updateLoopSamples();
             nextEventIndex = 0;
             metroBeat = INT64_MIN;   // click again if restarting on a beat
+            catchingUp = true;
             // Clear voices
             for (size_t i = 0; i < MAX_VOICES; ++i) {
                 for (int j = 0; j < 3; j++) {
@@ -494,6 +534,7 @@ void AudioEngine::applyMessages() {
           currentEv = currentEv->left;
         }
         hasPendingEventSwap = false;
+        catchingUp = true;
 
         nextEventIndex = 0;
     }
@@ -643,45 +684,87 @@ float AudioEngine::metronomeSample(uint64_t sc) {
 // Fires every event the playhead (currentBeat) has reached. `offset` is
 // where in the current block that is, for the VST3 plugins.
 void AudioEngine::fireDueEvents(uint32_t blockFrames, uint32_t offset) {
+    if (catchingUp) catchUp(blockFrames, offset);
     while (currentEv && currentEv->beat <= currentBeat) {
-        if (currentEv->type == EV_NOTE_START) {
-            int t = currentEv->profile;
-            float freq = ref * currentEv->ratio.eval();
-            float noteGain = PdHost::dbToGain(currentEv->gainDb);
-            bool played = false;
-            if (pd.routes(t)) {
-                pd.noteOn(t, currentEv->id, freq, 1.0f, noteGain);
-                played = true;
-            }
-            if (t >= 0 && t < MAX_TRACKS && plugins[t].instrument) {
-                // The note's gain becomes its velocity: 0 dB = 100/127
-                float velocity = std::clamp(noteGain * (100.0f / 127.0f), 0.0f, 1.0f);
-                plugins[t].instrument->noteOn((int)offset, currentEv->id, freq, velocity);
-                played = true;
-            }
-            if (!played) pd.diag.unroutedNotes++;   // track has no patch or instrument
-        } else if (currentEv->type == EV_NOTE_END) {
-            pd.noteOff(currentEv->id);
-            for (TrackPlugins& tp : plugins)
-                if (tp.instrument) tp.instrument->noteOff((int)offset, currentEv->id);
-        } else if (currentEv->type == EV_PERC) {
-            // Starting (or looping back) mid-song skips past every
-            // earlier event at once; only play hits that are due now.
-            double lateSamples = (double)sampleCounter - sampleAtBeat(currentEv->beat);
-            if (lateSamples <= blockFrames) {
-                // The blip's velocity is kept as a gain, like a note's (0 dB = 1)
-                float g = PdHost::dbToGain(currentEv->gainDb);
-                pd.hit(currentEv->profile, g);
-                percNoteOn(currentEv->profile, currentEv->id, g, offset);
-            }
-        } else if (currentEv->type == EV_AUDIO_START) {
-            // Started late (mid-clip) it still plays from the right place
-            startClip(currentEv->profile, currentEv->id, currentEv->beat);
-        } else if (currentEv->type == EV_AUDIO_END) {
-            stopClip(currentEv->profile, currentEv->id);
-        }
+        playEvent(currentEv, blockFrames, offset);
         pd.diag.events++;
         currentEv = next_playable(currentEv);
+    }
+}
+
+// Playback starting at currentBeat, with currentEv anywhere before it.
+// Firing every earlier event at once used to send hundreds of note-ons and
+// -offs in one block, more than a VST3 instrument's event list holds (512):
+// the rest, including the notes at the playhead and some note-offs, were
+// lost, so notes went missing or hung. Now only what is still sounding is
+// started. Events within a hair of the playhead still play normally, as
+// the playhead's beat goes through float seconds and back.
+void AudioEngine::catchUp(uint32_t blockFrames, uint32_t offset) {
+    catchingUp = false;
+    const double before = currentBeat - 1e-4;
+    size_t open = 0;
+    for (; currentEv && currentEv->beat < before; currentEv = next_playable(currentEv)) {
+        Event* e = currentEv;
+        if (e->type == EV_NOTE_START || e->type == EV_AUDIO_START) {
+            if (open < sounding.size()) sounding[open++] = e;
+        } else if (e->type == EV_NOTE_END || e->type == EV_AUDIO_END) {
+            // A note's end can carry another track than its start (moving a
+            // note between tracks only changes the start), and note ids are
+            // unique, so notes match by id. Clip ids are per track.
+            const bool note = e->type == EV_NOTE_END;
+            for (size_t k = 0; k < open; k++) {
+                const Event* s = sounding[k];
+                if (s->id != e->id || s->type != (note ? EV_NOTE_START : EV_AUDIO_START) ||
+                    (!note && s->profile != e->profile)) continue;
+                std::copy(sounding.begin() + k + 1, sounding.begin() + open, sounding.begin() + k);
+                open--;
+                break;
+            }
+        }
+        // Perc hits before the playhead are over: skipped
+    }
+    for (size_t k = 0; k < open; k++) {
+        playEvent(sounding[k], blockFrames, offset);
+        pd.diag.events++;
+    }
+}
+
+void AudioEngine::playEvent(Event* ev, uint32_t blockFrames, uint32_t offset) {
+    if (ev->type == EV_NOTE_START) {
+        int t = ev->profile;
+        float freq = ref * ev->ratio.eval();
+        float noteGain = PdHost::dbToGain(ev->gainDb);
+        bool played = false;
+        if (pd.routes(t)) {
+            pd.noteOn(t, ev->id, freq, 1.0f, noteGain);
+            played = true;
+        }
+        if (t >= 0 && t < MAX_TRACKS && plugins[t].instrument) {
+            // The note's gain becomes its velocity: 0 dB = 100/127
+            float velocity = std::clamp(noteGain * (100.0f / 127.0f), 0.0f, 1.0f);
+            plugins[t].instrument->noteOn((int)offset, ev->id, freq, velocity);
+            played = true;
+        }
+        if (!played) pd.diag.unroutedNotes++;   // track has no patch or instrument
+    } else if (ev->type == EV_NOTE_END) {
+        pd.noteOff(ev->id);
+        for (TrackPlugins& tp : plugins)
+            if (tp.instrument) tp.instrument->noteOff((int)offset, ev->id);
+    } else if (ev->type == EV_PERC) {
+        // Starting (or looping back) mid-song skips past every
+        // earlier event at once; only play hits that are due now.
+        double lateSamples = (double)sampleCounter - sampleAtBeat(ev->beat);
+        if (lateSamples <= blockFrames) {
+            // The blip's velocity is kept as a gain, like a note's (0 dB = 1)
+            float g = PdHost::dbToGain(ev->gainDb);
+            pd.hit(ev->profile, g);
+            percNoteOn(ev->profile, ev->id, g, offset);
+        }
+    } else if (ev->type == EV_AUDIO_START) {
+        // Started late (mid-clip) it still plays from the right place
+        startClip(ev->profile, ev->id, ev->beat);
+    } else if (ev->type == EV_AUDIO_END) {
+        stopClip(ev->profile, ev->id);
     }
 }
 
@@ -787,6 +870,7 @@ void AudioEngine::processBlock(float* outL, float* outR, const float* input, uin
                 recPassCount = k + 1;
             }
             currentEv = activeEvents.get_first();
+            catchingUp = true;
         }
     }
 
@@ -808,7 +892,17 @@ void AudioEngine::processBlock(float* outL, float* outR, const float* input, uin
             const double beat = isPlaying ? beatAtSample(sampleCounter) : currentBeat;
             const AutoLane& lane = g_globalLanes[GLOBAL_GAIN];
             masterTarget = lane.points.empty() ? 1.0f : masterGainFromValue(lane.valueAt(beat));
+            // Track gain lanes. One being recorded (held) leaves the fader in
+            // charge, which is what's moving it.
+            for (int t = 0; t < MAX_TRACKS; t++) {
+                laneGain[t] = -1.0f;
+                if (t >= (int)g_automation.size()) continue;
+                for (const AutoLane& l : g_automation[t])
+                    if (l.plugin == AUTO_TRACK_GAIN && !l.points.empty() && !l.held)
+                        laneGain[t] = PdHost::dbToGain(trackDbFromValue(l.valueAt(beat)));
+            }
         }
+        // Without the lock, the lanes' last values stand for this block
     }
     const float master0 = masterGain;
     const float masterStep = n > 0 ? (masterTarget - master0) / (float)n : 0.0f;
@@ -818,7 +912,7 @@ void AudioEngine::processBlock(float* outL, float* outR, const float* input, uin
     std::array<float, MAX_TRACKS> g0, gStep;
     for (int t = 0; t < MAX_TRACKS; t++) {
         audible[t] = trackAudible[t].load(std::memory_order_relaxed);
-        float target = trackGain[t].load(std::memory_order_relaxed);
+        float target = laneGain[t] >= 0.0f ? laneGain[t] : trackGain[t].load(std::memory_order_relaxed);
         g0[t] = mixGain[t];
         gStep[t] = n > 0 ? (target - g0[t]) / (float)n : 0.0f;
         mixGain[t] = target;
@@ -990,24 +1084,288 @@ void AudioEngine::applyAutomation(uint32_t pos, uint32_t len) {
     }
 }
 
+// ======================================================
+// ================ PARALLEL TRACK CHAINS ================
+// ======================================================
+//
+// Each block, the tracks whose plugins need running are a job. The audio
+// thread publishes it, wakes some workers, and then takes tracks from it
+// itself; whoever is free takes the next one (slowest first). It returns
+// once every track is done. The tracks don't share anything until the mix,
+// and every plugin instance is only ever run by one thread at a time.
+
+struct AudioEngine::Workers {
+    AudioEngine* engine = nullptr;
+    std::vector<pthread_t> threads;   // through JACK: its handles, joined with jack_client_stop_thread
+    bool viaJack = false;
+    sem_t wake;
+    std::atomic<bool> quit{false};
+
+    // Each worker's scheduling as it sees it (its priority, or -1 if it isn't
+    // realtime), reported until startWorkers() has settled them
+    std::array<std::atomic<int>, MAX_TRACKS> rtPrio{};
+    std::atomic<bool> settled{false};
+    struct Arg { Workers* w; int index; };
+    std::array<Arg, MAX_TRACKS> args{};
+
+    // The job. `claim` packs {generation:32, next:16, count:16}, so a
+    // thread can only take a track of the job it read; the fields below are
+    // written before the job is published and not again until it's done.
+    std::atomic<uint64_t> claim{0};
+    std::atomic<int> remaining{0};
+    std::array<int, MAX_TRACKS> tasks{};
+    uint32_t n = 0;
+    vst3::Transport transport;
+
+    bool take(int& track) {
+        uint64_t w = claim.load(std::memory_order_acquire);
+        for (;;) {
+            const uint32_t next = (uint32_t)(w >> 16) & 0xffff, count = (uint32_t)w & 0xffff;
+            if (next >= count) return false;
+            const uint64_t taken = (w & ~(0xffffull << 16)) | ((uint64_t)(next + 1) << 16);
+            if (claim.compare_exchange_weak(w, taken, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                track = tasks[next];
+                return true;
+            }
+        }
+    }
+
+    void runAvailable() {
+        int t;
+        while (take(t)) {
+            engine->runChain(t, n, transport);
+            remaining.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    static int ownPriority() {
+        const int policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
+        if (policy != SCHED_FIFO && policy != SCHED_RR) return -1;
+        sched_param sp{};
+        sched_getparam(0, &sp);
+        return sp.sched_priority;
+    }
+
+    static void* main(void* arg) {
+        Arg& a = *static_cast<Arg*>(arg);
+        Workers& w = *a.w;
+        pthread_setname_np(pthread_self(), "sonnote-fx");
+#if defined(__x86_64__) || defined(__i386__)
+        _mm_setcsr(_mm_getcsr() | 0x8040);   // flush denormals to zero, as plugins expect
+#endif
+        while (!w.settled.load(std::memory_order_acquire) && !w.quit.load(std::memory_order_acquire)) {
+            w.rtPrio[a.index].store(ownPriority(), std::memory_order_release);
+            usleep(2000);
+        }
+        for (;;) {
+            while (sem_wait(&w.wake) != 0 && errno == EINTR) {}
+            if (w.quit.load(std::memory_order_acquire)) break;
+            w.runAvailable();
+        }
+        return nullptr;
+    }
+};
+
+// Records the audio thread's realtime priority (now and then: the server can
+// make it realtime after the first cycles), for the workers to match
+void AudioEngine::noteAudioPriority() {
+    // Every cycle until it's realtime, then every 256th
+    if (audioPrio.load(std::memory_order_relaxed) > 0 && (audioPrioCheck++ & 255) != 0) return;
+    audioPrio.store(Workers::ownPriority(), std::memory_order_relaxed);
+}
+
+// Stops and joins a pool that the audio thread no longer sees
+static void joinWorkers(AudioEngine::Workers& w, jack_client_t* client);
+
+void AudioEngine::startWorkers(int count) {
+    stopWorkers();
+    if (count < 0) {
+        // One per spare physical core (assuming 2 threads per core); the
+        // audio thread is one of the cores
+        const int hw = (int)std::thread::hardware_concurrency();
+        count = std::clamp(hw / 2 - 1, 0, 6);
+    }
+    count = std::min(count, MAX_TRACKS - 1);
+    if (count <= 0) return;
+    jack_client_t* client = jack ? jack->client : nullptr;
+
+    // Made and checked here, out of the audio thread's sight; it only sees
+    // them once they're ready (below)
+    auto w = std::make_unique<Workers>();
+    w->engine = this;
+    sem_init(&w->wake, 0, 0);
+    w->viaJack = client != nullptr;
+    for (int i = 0; i < count; i++) {
+        w->args[i] = {w.get(), i};
+        w->rtPrio[i] = -2;   // not reported yet
+        pthread_t tid;
+        int err = client ? jack_client_create_thread(client, &tid, 0, 0, &Workers::main, &w->args[i])
+                         : pthread_create(&tid, nullptr, &Workers::main, &w->args[i]);
+        if (err != 0) {
+            std::cerr << "Couldn't start audio worker thread " << i << "\n";
+            break;
+        }
+        w->threads.push_back(tid);
+    }
+    if (w->threads.empty()) { sem_destroy(&w->wake); return; }
+
+    // Under JACK they have to be realtime at the audio thread's priority:
+    // the audio thread waits on them, so one that's lower could be preempted
+    // by what the audio thread outranks, or not run at all. Ask with -1
+    // first, which PipeWire takes as "its realtime priority" (the one the
+    // audio thread has); real JACK wants the number. (PipeWire's libjack
+    // gives garbage for jack_client_real_time_priority(), and turns other
+    // numbers into other priorities: 20 came out as 1.) Offline, ordinary
+    // threads are fine.
+    bool ok = !client;
+    if (client) {
+        auto allMatch = [&](int waitMs) {
+            for (int ms = 0;; ms += 2) {
+                const int want = audioPrio.load(std::memory_order_relaxed);
+                bool all = want > 0;
+                for (size_t i = 0; i < w->threads.size(); i++)
+                    if (w->rtPrio[i].load(std::memory_order_acquire) < want) all = false;
+                if (all || ms >= waitMs) return all;
+                usleep(2000);
+            }
+        };
+        for (int prio : {-1, jack_client_real_time_priority(client)}) {
+            for (size_t i = 0; i < w->threads.size(); i++)
+                if (w->rtPrio[i].load() < audioPrio.load()) jack_acquire_real_time_scheduling(w->threads[i], prio);
+            if ((ok = allMatch(500))) break;
+        }
+    }
+    w->settled.store(true, std::memory_order_release);
+    if (!ok) {
+        std::cerr << "Audio worker threads couldn't get the audio thread's realtime priority ("
+                  << audioPrio.load() << "); processing tracks on the audio thread alone\n";
+        joinWorkers(*w, client);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(processMutex);   // the callback skips (silent) for this moment
+    workers = std::move(w);
+}
+
+static void joinWorkers(AudioEngine::Workers& w, jack_client_t* client) {
+    w.quit.store(true, std::memory_order_release);
+    for (size_t i = 0; i < w.threads.size(); i++) sem_post(&w.wake);
+    for (pthread_t tid : w.threads) {
+        if (w.viaJack && client) jack_client_stop_thread(client, tid);
+        else pthread_join(tid, nullptr);
+    }
+    sem_destroy(&w.wake);
+}
+
+void AudioEngine::stopWorkers() {
+    std::unique_ptr<Workers> w;
+    {
+        std::lock_guard<std::mutex> lock(processMutex);   // not mid-block
+        w = std::move(workers);
+    }
+    if (w) joinWorkers(*w, jack ? jack->client : nullptr);
+}
+
+int AudioEngine::workerCount() const { return workers ? (int)workers->threads.size() : 0; }
+
+static bool silentBuf(const float* x, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        if (x[i] != 0.0f) return false;
+    return true;
+}
+
+static uint64_t nowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// One track's instrument and effects, on its bus. Runs on the audio thread
+// or a worker; it touches only this track's plugins, bus, scratch and run.
+void AudioEngine::runChain(int t, uint32_t n, const vst3::Transport& tr) {
+    const uint64_t start = nowNs();
+    TrackPlugins& tp = plugins[t];
+    float* L = busL(t);
+    float* R = busR(t);
+    float* inL = fxScratch.data() + (size_t)t * 2 * MAX_BLOCK;
+    float* inR = inL + MAX_BLOCK;
+    if (tp.instrument) tp.instrument->process(nullptr, nullptr, L, R, (int)n, tr);
+    for (auto& fx : tp.effects) {
+        std::copy_n(L, n, inL);
+        std::copy_n(R, n, inR);
+        std::fill_n(L, n, 0.0f);
+        std::fill_n(R, n, 0.0f);
+        fx->process(inL, inR, L, R, (int)n, tr);
+    }
+    float peak = 0.0f;
+    for (uint32_t i = 0; i < n; i++) peak = std::max(peak, std::max(std::fabs(L[i]), std::fabs(R[i])));
+    TrackRun& run = trackRun[t];
+    run.silentFrames = peak < SILENT_PEAK ? run.silentFrames + n : 0;
+    run.costNs = nowNs() - start;
+}
+
 void AudioEngine::processPlugins(uint32_t n, uint64_t blockStart) {
     vst3::Transport tr;
     tr.playing = isPlaying;
     tr.beat = beatAtSample(blockStart);
     tr.tempo = tempoMap.bpmAt(tr.beat);
     tr.samplePos = (int64_t)blockStart;
-    float* inL = fxScratch.data();
-    float* inR = inL + MAX_BLOCK;
+
+    // Which tracks need running
+    const uint64_t hold = (uint64_t)(SLEEP_AFTER * sampleRate);
+    std::array<int, MAX_TRACKS> tasks;
+    int count = 0, sleeping = 0;
     for (int t = 0; t < MAX_TRACKS; t++) {
         TrackPlugins& tp = plugins[t];
-        if (tp.instrument) tp.instrument->process(nullptr, nullptr, busL(t), busR(t), (int)n, tr);
-        for (auto& fx : tp.effects) {
-            std::copy_n(busL(t), n, inL);
-            std::copy_n(busR(t), n, inR);
-            std::fill_n(busL(t), n, 0.0f);
-            std::fill_n(busR(t), n, 0.0f);
-            fx->process(inL, inR, busL(t), busR(t), (int)n, tr);
-        }
+        if (!tp.instrument && tp.effects.empty()) continue;
+        TrackRun& run = trackRun[t];
+        bool input = !silentBuf(busL(t), n) || !silentBuf(busR(t), n);
+        uint64_t tail = 0;
+        auto look = [&](vst3::Plugin& p) {
+            input = input || p.hasPendingInput();
+            const uint32_t s = p.tailSamples();
+            tail = (s == UINT32_MAX || tail == UINT64_MAX) ? UINT64_MAX : tail + s;
+        };
+        if (tp.instrument) look(*tp.instrument);
+        for (auto& fx : tp.effects) look(*fx);
+        if (input) run.quietFrames = 0;
+        const bool asleep = !input && tail != UINT64_MAX && run.quietFrames >= std::max(hold, tail) &&
+                            run.silentFrames >= hold;
+        if (!input) run.quietFrames += n;
+        if (asleep) { sleeping++; continue; }   // its bus is silent already
+        tasks[count++] = t;
+    }
+    sleepingTracks.store(sleeping, std::memory_order_relaxed);
+
+    // (Some plugins share state between their instances, such as random
+    // generators, so which order tracks run in changes their output
+    // slightly. Exports weren't sample-identical run to run before either:
+    // plugins carry their state from one to the next.)
+    if (!workers || count < 2) {
+        for (int k = 0; k < count; k++) runChain(tasks[k], n, tr);
+        return;
+    }
+
+    // Slowest first, so the last to finish isn't a slow one started late
+    for (int i = 1; i < count; i++)
+        for (int k = i; k > 0 && trackRun[tasks[k - 1]].costNs < trackRun[tasks[k]].costNs; k--)
+            std::swap(tasks[k], tasks[k - 1]);
+
+    Workers& w = *workers;
+    std::copy_n(tasks.begin(), count, w.tasks.begin());
+    w.n = n;
+    w.transport = tr;
+    w.remaining.store(count, std::memory_order_relaxed);
+    const uint64_t gen = (w.claim.load(std::memory_order_relaxed) >> 32) + 1;
+    w.claim.store((gen << 32) | (uint64_t)count, std::memory_order_release);
+    const int wake = std::min<int>(count - 1, (int)w.threads.size());
+    for (int i = 0; i < wake; i++) sem_post(&w.wake);
+    w.runAvailable();
+    // The rest are being run right now; they finish soon
+    while (w.remaining.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        _mm_pause();
+#endif
     }
 }
 
@@ -1175,6 +1533,7 @@ bool AudioEngine::exportWav(const char* path, EventTree* events, float startBeat
     bool wasRecording = recRequested;
     recRequested = false;
     exporting = true;
+    trackRun = {};   // every track starts awake, whatever was playing before
     auto eachPlugin = [this](auto fn) {
         for (TrackPlugins& tp : plugins) {
             if (tp.instrument) fn(*tp.instrument);

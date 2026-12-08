@@ -1,122 +1,74 @@
 #ifndef INCLUDE_PARSER_HPP
 #define INCLUDE_PARSER_HPP
 
+// A small expression language, compiled to a flat stack program.
+//
+//   numbers      3   0.25   1e-3   .5
+//   variables    whatever names the caller passes to compile()
+//   constants    pi  tau  e
+//   operators    + - * / % ^   == != < <= > >=   && || !   cond ? a : b
+//                (^ binds tighter than unary minus: -2^2 == -4)
+//                a number directly before a name or '(' multiplies: 2beat, 3(t+1)
+//   functions    sin cos tan asin acos atan atan2(y,x) sinh cosh tanh
+//                exp log log2 log10 sqrt abs sign floor ceil round fract
+//                pow(x,y) mod(x,y) min(a,b) max(a,b) clamp(x,lo,hi)
+//                mix(a,b,f) step(edge,x) smoothstep(e0,e1,x) noise(x)
+//
+// Comparisons and logic give 1 or 0; anything non-zero counts as true.
+// Both sides of ?: are evaluated (every function is pure, so only the cost
+// differs). Constant parts are folded at compile time, and eval() never
+// allocates, so it is safe to call from the audio thread.
+
 #include <cstdint>
-#include <cmath>
-#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <initializer_list>
 
-struct Operand;
+class Expr {
+public:
+  // Compile `src`. Variable i in eval()'s array is the name vars[i];
+  // "beat|b" gives a variable an alias.
+  // On failure returns false, error() says why and where, and eval() gives 0.
+  bool compile(std::string_view src, std::initializer_list<std::string_view> vars);
+  bool compile(std::string_view src, const std::vector<std::string_view>& vars);
 
+  double eval(const double* vars) const;
 
-struct ArithNode {
-  char type;
-  char operation;
-  Operand* operands;
-  float val;
-  bool noVal;
-  ArithNode* pronumPowers[4];
+  bool ok() const { return err.empty(); }
+  const std::string& error() const { return err; }
+  bool isConstant() const;        // true if no variable is used
+  bool usesVar(int index) const;
+  void usedVars(std::vector<int>& out) const;   // each variable index used, once, ascending
 
-  ArithNode(char t) : type(t) {
-    operands = nullptr;
-    operation = '~';
-    noVal = true;
-    pronumPowers[0] = nullptr;
-    pronumPowers[1] = nullptr;
-    pronumPowers[2] = nullptr;
-    pronumPowers[3] = nullptr;
-  }
+  static constexpr int kMaxStack = 64;
+
+  struct Op {
+    uint8_t code;
+    uint16_t slot;  // variable index for LOAD
+    double imm;     // value for CONST
+  };
+
+private:
+  std::vector<Op> code;
+  std::string err;
 };
 
-struct Operand {
-  char operation;
-  ArithNode* node;
-  Operand* next;
-
-  Operand(ArithNode* n, char op) : operation(op), node(n) {
-    next = nullptr;
-  }
-};
-
-float getNum(char*&, bool& noVal);
-ArithNode* parseE(char*&);
-ArithNode* parseT(char*&);
-ArithNode* parseN(char*&);
-ArithNode* parseF(char*&);
-
+// The expression attached to an Event: variables are `beat` (or `b`) and
+// `t` (or `time`).
 struct ArithTree {
-  ArithNode* root;
+  Expr expr;
 
-  ArithTree() {
-    root = nullptr;
+  ArithTree() = default;
+  explicit ArithTree(std::string_view src) {
+    expr.compile(src, {"beat|b", "t|time"});
   }
 
-  ArithTree(char* str) {
-    root = parseE(str);
+  float evaluate(float beat, float t) const {
+    double v[2] = {beat, t};
+    return (float)expr.eval(v);
   }
-
-  float evaluate(float a, float b, float c, float d) {
-    if (root)
-      return evaluate(root, a, b, c, d);
-    else
-      return 0;
-  }
-
-  float evaluate(ArithNode* node, float a, float b, float c, float d) {
-    if (node->type == 'E') {
-      Operand* current = node->operands;
-      float result = evaluate(current->node, a, b, c, d);
-      current = current->next;
-      while (current) {
-        if (current->operation == '+')
-          result += evaluate(current->node, a, b, c, d);
-        else if (current->operation == '-')
-          result -= evaluate(current->node, a, b, c, d);
-        current = current->next;
-      }
-      return result;
-    } else if (node->type == 'T') {
-      //printf("T");
-      //std::fflush(stdout);
-      Operand* current = node->operands;
-      float result = evaluate(current->node, a, b, c, d);
-      current = current->next;
-      while (current) {
-        //printf("got next\n");
-        if (current->operation == '*')
-          result = result * evaluate(current->node, a, b, c, d);
-        else if (current->operation == '/')
-          result = result / evaluate(current->node, a, b, c, d);
-        current = current->next;
-      }
-      return result;
-    } else if (node->type == 'F') {
-      //printf("F");
-      //std::fflush(stdout);
-      if (node->operation == '~') {
-        return evaluate(node->operands->node, a, b, c, d);
-      } else if (node->operation == '-') {
-        return -1 * evaluate(node->operands->node, a, b, c, d);
-      }
-    } else if (node->type == 'N') {
-      //printf("N");
-      //std::fflush(stdout);
-      float pows[4];
-      for (int i = 0; i < 4; i++) {
-        if (node->pronumPowers[i])
-          pows[i] = evaluate(node->pronumPowers[i], a, b, c, d);
-        else
-          pows[i] = 0;
-      }
-      float value = std::pow(a, pows[0]) * \
-        std::pow(b, pows[1])  * std::pow(c, pows[2]) \
-        * std::pow(d, pows[3]);
-      if (!node->noVal)
-        value = value * node->val;
-      //printf("value at N: %f\n", value);
-      return value;
-    }
-    return 0;
-  }
+  bool isConstant() const { return expr.isConstant(); }
 };
 
 #endif

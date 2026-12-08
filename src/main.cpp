@@ -10,10 +10,13 @@
 #include <cstring>
 #include <string>
 #include <map>
+#include <thread>
+#include <set>
 #include <deque>
 #include <filesystem>
 #include <mutex>
 #include <memory>
+#include <tuple>
 #include <iostream>
 #include <chrono>
 #include <sndfile.h>
@@ -23,6 +26,8 @@
 #include "audio_engine.hpp"
 #include "utils.hpp"
 #include "ui.hpp"
+#include "animation.hpp"
+#include "spectrogram.hpp"
 
 #if defined(__APPLE__)
   #define GL_SILENCE_DEPRECATION
@@ -41,8 +46,8 @@ float ref = 440.0f;
 enum class TrackType : int32_t { Standard = 0, Audio = 1, Perc = 2 };
 
 // What automation mode shows for a track (Track::autoPlugin): nothing, the
-// velocity of its notes / blips, or a parameter of one of its plugins
-// (AUTO_INSTRUMENT or the k-th effect, see AutoLane).
+// velocity of its notes / blips, its gain (AUTO_TRACK_GAIN) or a parameter
+// of one of its plugins (AUTO_INSTRUMENT or the k-th effect, see AutoLane).
 constexpr int AUTO_NONE     = -2;
 constexpr int AUTO_VELOCITY = -1;
 
@@ -53,7 +58,8 @@ struct Track {
     bool        mute  = false;
     bool        solo  = false;
     bool        armed = false;   // record enabled (audio tracks only)
-    float       gainDb = 0.0f;   // sent to the Pd patch as [r $0-gain]; PdHost::MIN_DB = silent
+    float       gainDb = 0.0f;   // the fader; PdHost::MIN_DB = silent. A gain lane with points overrides it
+    float       faderDb = 0.0f;  // what the fader shows: gainDb, or the gain lane's value at the playhead
     std::string pdPatch;         // resolved against PdHost::patchDir; "" = no patch
     Profile     profile;         // built-in synth settings (perc tracks use freq/hold)
 
@@ -75,6 +81,7 @@ struct Track {
 // Name of the lane automation mode shows for a track
 static std::string autoTargetName(const Track& t) {
     if (t.autoPlugin == AUTO_VELOCITY && t.type != TrackType::Audio) return "Velocity";
+    if (t.autoPlugin == AUTO_TRACK_GAIN) return "Gain";
     if (t.autoPlugin >= 0) return t.autoName.empty() ? "Parameter " + std::to_string(t.autoParam) : t.autoName;
     return "(none)";
 }
@@ -549,6 +556,33 @@ void readJump(char* jump, int& num, int& den, float& val) {
   }
 }
 
+// The Jump size: "a/b", or "a" for a/1, both whole numbers above 0 (spaces
+// allowed). False for anything else, leaving `out` alone.
+bool parseJump(const char* text, Ratio& out) {
+  auto number = [](const char*& p, uint32_t& v) {
+    while (*p == ' ') p++;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+      n = n * 10 + (*p++ - '0');
+      if (n > 1000000) return false;   // far past any useful interval
+    }
+    v = (uint32_t)n;
+    while (*p == ' ') p++;
+    return v > 0;
+  };
+  const char* p = text ? text : "";
+  uint32_t num = 0, den = 1;
+  if (!number(p, num)) return false;
+  if (*p == '/') {
+    p++;
+    if (!number(p, den)) return false;
+  }
+  if (*p != '\0') return false;
+  out = {num, den};
+  return true;
+}
+
 Event* findNote(Event* current, Ratio value) {
   if (value.den == 99999999 && value.num == 99999999)
     return nullptr;
@@ -578,8 +612,7 @@ Event* next(Event* ev) {
     else
       current = current->parent;
   }
-  std::fflush(stdout);
-  return current;
+  return current;   // runs on the audio thread too: no stdio here
 }
 
 Event* prev(Event* ev) {
@@ -1175,12 +1208,25 @@ static void writeVarLen(Stream& f, uint32_t value) {
         f.put(buf[i]);
 }
 
+// What the note window shows, saved with the project: where it's scrolled
+// to and its zoom, and how notes snap in pitch (h, '-', the scale's 1)
+struct ViewState {
+    float x0 = 0.0f, y0 = 6.0f;      // world x at the left edge, y at the top
+    float sx = 120.0f, sy = 80.0f;   // pixels per beat, per octave
+    int32_t harmMode = 0;            // Canvas2D::HarmMode
+    Ratio scaleRoot{1, 1};
+    bool scaleMinor = false;
+    bool inverseHarmony = false;
+};
+
 // --- Write binary song file ---
 bool save_song(const std::string& path,
                EventTree& beatEvents,
                const std::vector<Track>& tracks,
                const std::vector<std::vector<Clip>>& clips,
-               const std::vector<std::vector<AutoLane>>& automation)
+               const std::vector<std::vector<AutoLane>>& automation,
+               const ViewState& view,
+               const anim::Scene& scene)
 {
     std::ofstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
@@ -1188,7 +1234,6 @@ bool save_song(const std::string& path,
     // Magic header
     f.write("SONN", 4);
 
-    char expr[40];
     float v;
     int t, l, p;
     uint32_t id, numB, denB, numR, denR;
@@ -1213,10 +1258,8 @@ bool save_song(const std::string& path,
 
     while (current) {
       v = current->beat;
-      sprintf(expr, "%s", current->string_expr.c_str());
-      //sprintf(expr, "3.0\0");
-      l = strlen(expr);
-      printf("expr: %s, len: %d\n", expr, l);
+      const std::string& expr = current->string_expr;
+      l = (int)expr.size();
       t = current->type;
       p = current->profile;
       id = current->id;
@@ -1226,7 +1269,7 @@ bool save_song(const std::string& path,
       denR = current->ratio.den;
       f.write(reinterpret_cast<const char*>(&v), sizeof(float));
       f.write(reinterpret_cast<const char*>(&l), sizeof(int));
-      f.write(expr, l);
+      f.write(expr.data(), l);
       f.write(reinterpret_cast<const char*>(&t), sizeof(int));
       f.write(reinterpret_cast<const char*>(&id), sizeof(uint32_t));
       f.write(reinterpret_cast<const char*>(&numR), sizeof(uint32_t));
@@ -1370,6 +1413,35 @@ bool save_song(const std::string& path,
         }
     }
 
+    // Each beat event's word (only note starts have them), in the order the
+    // beat events were written above. Last, since older builds stop at a
+    // chunk they don't know.
+    f.write("WORD", 4);
+    f.write(reinterpret_cast<const char*>(&eventCount), sizeof(eventCount));
+    for (current = beatEvents.get_first(); current; current = next(current))
+      putBytes(current->word.data(), (uint32_t)current->word.size());
+
+    // The view, last for the same reason. Its size comes first, so fields
+    // can be added at the end and older readers skip what they don't know.
+    {
+        std::string v;
+        auto put = [&v](const auto& x) { v.append(reinterpret_cast<const char*>(&x), sizeof x); };
+        put(view.x0); put(view.y0); put(view.sx); put(view.sy);
+        put(view.harmMode);
+        put(view.scaleRoot.num); put(view.scaleRoot.den);
+        const uint8_t flags = (view.scaleMinor ? 1 : 0) | (view.inverseHarmony ? 2 : 0);
+        put(flags);
+        f.write("VIEW", 4);
+        putBytes(v.data(), (uint32_t)v.size());
+    }
+
+    // The animation, as text (see anim::serialize). Last, after VIEW.
+    {
+        const std::string a = anim::serialize(scene);
+        f.write("ANIM", 4);
+        putBytes(a.data(), (uint32_t)a.size());
+    }
+
     f.close();
     return true;
 }
@@ -1489,7 +1561,15 @@ struct Canvas2D {
 
     bool  snap_to_grid = false;
     bool snap_harmonics = true;
-    bool snap_foci = true;
+    // h cycles how notes snap in pitch: to the harmonics of the focus, to
+    // the harmonics of the root of the notes sounding together, or to a
+    // scale across the whole window
+    enum HarmMode { HARM_FOCI, HARM_CHORD, HARM_SCALE };
+    HarmMode harmMode = HARM_FOCI;
+    // Scale mode: the scale's 1, set by right-clicking a note (back to 1/1
+    // on every h), and major or minor ('-')
+    Ratio scaleRoot{1, 1};
+    bool scaleMinor = false;
     float snap_x = 0.125f;  // snap to quarter-beats
     float snap_y = 1.0/12.0;  // snap to semitones
 
@@ -1504,8 +1584,10 @@ struct Canvas2D {
     std::vector<uint32_t> spareIDs;
     uint32_t nextID = 1;
     float split_start = -1.0f;
+    std::string notice;   // a message for the status line, picked up (and cleared) by the main loop
     int heldProfile = -1;   // track of a note picked up with f / l, -1 = none
     float heldGainDb = 0.0f; // and its gain
+    std::string heldWord;    // and its word
 
     std::vector<Event*> currentEvsAtCursor;
 
@@ -1538,6 +1620,29 @@ struct Canvas2D {
     // instead of up (9/8, 5/4, ...)
     bool inverseHarmony = false;
 
+    // The view saved with the project
+    ViewState viewState() const {
+      ViewState v;
+      v.x0 = x0; v.y0 = y0; v.sx = sx; v.sy = sy;
+      v.harmMode = harmMode;
+      v.scaleRoot = scaleRoot;
+      v.scaleMinor = scaleMinor;
+      v.inverseHarmony = inverseHarmony;
+      return v;
+    }
+    // Takes what makes sense of a loaded view and leaves the rest
+    void applyViewState(const ViewState& v) {
+      auto ok = [](float f) { return std::isfinite(f); };
+      if (ok(v.x0)) x0 = v.x0;
+      if (ok(v.y0)) y0 = v.y0;
+      if (ok(v.sx) && v.sx > 0.0f) sx = std::clamp(v.sx, 2.0f, 20000.0f);
+      if (ok(v.sy) && v.sy > 0.0f) sy = std::clamp(v.sy, 2.0f, 20000.0f);
+      if (v.harmMode >= HARM_FOCI && v.harmMode <= HARM_SCALE) harmMode = (HarmMode)v.harmMode;
+      if (v.scaleRoot.num > 0 && v.scaleRoot.den > 0) scaleRoot = v.scaleRoot;
+      scaleMinor = v.scaleMinor;
+      inverseHarmony = v.inverseHarmony;
+    }
+
     // Notes copied with c, pasted at the cursor with v. Kept by value, so
     // they survive the originals being edited or deleted.
     struct CopiedNote {
@@ -1546,6 +1651,8 @@ struct Canvas2D {
       Ratio ratio;
       int profile;
       float gainDb;
+      bool perc = false;   // a perc blip (no length or ratio)
+      std::string word;
     };
     std::vector<CopiedNote> clipboard;
 
@@ -1558,6 +1665,57 @@ struct Canvas2D {
       int lane = -1;           // >= 0: typing a value for this global lane instead
       float beat = 0.0f;       // at this beat
     } gainEdit;
+
+    // Word box (w): the word or syllable sung on a note. Enter sets it, Tab
+    // sets it and moves on to the track's next note (Shift+Tab: the one
+    // before), Esc cancels. An empty box removes the word.
+    struct WordEdit {
+      bool active = false;
+      std::string text;
+      Event* target = nullptr;   // note start
+    } wordEdit;
+    bool showWords = true;       // draw notes' words over them ("Show words" in the menu bar)
+
+    void startWordEdit(Event* note) {
+      if (!note || note->type != EV_NOTE_START) return;
+      wordEdit = {true, note->word, note};
+      SDL_StartTextInput();   // the text arrives as SDL_TEXTINPUT
+    }
+
+    // Printable ASCII only: the font has no other glyphs
+    void wordEditText(const char* utf8) {
+      for (const char* c = utf8; *c; c++)
+        if (*c >= 32 && *c <= 126 && wordEdit.text.size() < 200) wordEdit.text.push_back(*c);
+    }
+
+    void wordEditBackspace() {
+      std::string& t = wordEdit.text;
+      while (t.size() > 1 && (t.back() & 0xC0) == 0x80) t.pop_back();   // a whole UTF-8 character
+      if (!t.empty()) t.pop_back();
+    }
+
+    // Sets the word; step = +1 / -1 then opens the box on the next / previous
+    // note of the same track
+    void commitWordEdit(int step = 0) {
+      Event* note = wordEdit.target;
+      std::string w = wordEdit.text;
+      wordEdit = {};
+      if (!note || !hasEvent(note)) return;
+      size_t a = w.find_first_not_of(' '), b = w.find_last_not_of(' ');
+      w = a == std::string::npos ? "" : w.substr(a, b - a + 1);
+      if (w != note->word) {
+        pushUndo();
+        note->word = w;
+      }
+      if (step == 0) return;
+      std::vector<Event*> notes;   // the track's notes, in time order
+      for (Event* e = beatEvents.get_first(); e; e = next(e))
+        if (e->type == EV_NOTE_START && e->profile == note->profile) notes.push_back(e);
+      auto it = std::find(notes.begin(), notes.end(), note);
+      if (it == notes.end()) return;
+      if (step > 0 && it + 1 != notes.end()) startWordEdit(*(it + 1));
+      if (step < 0 && it != notes.begin()) startWordEdit(*(it - 1));
+    }
 
     // The EV_NOTE_END that closes a note start, or nullptr
     static Event* noteEndOf(Event* start) {
@@ -1573,11 +1731,26 @@ struct Canvas2D {
       return out;
     }
 
-    // Deselects every note. Returns true if any was selected.
+    std::vector<Event*> selectedBlips() {
+      std::vector<Event*> out;
+      for (Event* e = beatEvents.get_first(); e; e = next(e))
+        if (e->type == EV_PERC && e->selected) out.push_back(e);
+      return out;
+    }
+
+    // Selected notes and blips together, for the keys that act on both
+    std::vector<Event*> selectedEvents() {
+      std::vector<Event*> out = selectedNotes();
+      for (Event* b : selectedBlips()) out.push_back(b);
+      return out;
+    }
+
+    // Deselects every note and blip. Returns true if any was selected.
     bool clearSelection() {
       bool any = false;
       for (Event* e = beatEvents.get_first(); e; e = next(e))
         if (e->selected) { e->selected = false; any = true; }
+      if (!autoSel.beats.empty()) { autoSel.beats.clear(); any = true; }
       return any;
     }
 
@@ -1593,19 +1766,37 @@ struct Canvas2D {
       float first = starts[0]->beat;
       for (Event* s : starts) first = std::min(first, s->beat);
       for (Event* s : starts) {
+        if (s->type == EV_PERC) {
+          clipboard.push_back({s->beat - first, 0.0f, s->ratio, s->profile, s->gainDb, true});
+          continue;
+        }
         Event* end = noteEndOf(s);
         if (!end) continue;
-        clipboard.push_back({s->beat - first, end->beat - s->beat, s->ratio, s->profile, s->gainDb});
+        clipboard.push_back({s->beat - first, end->beat - s->beat, s->ratio, s->profile, s->gainDb, false, s->word});
       }
     }
 
     // Puts the clipboard down with its earliest note at `beat`
     void pasteNotes(float beat) {
       for (const CopiedNote& n : clipboard) {
+        if (n.perc) {
+          // Same as placing a blip by clicking: its own id, so it can be
+          // removed without touching other events at that beat
+          deleteBlips(blipsAt(n.profile, beat + n.offset, {}));
+          Event* ev = new Event(beat + n.offset, "4", EV_PERC);
+          ev->profile = n.profile;
+          ev->gainDb = n.gainDb;
+          if (!spareIDs.empty()) { ev->id = spareIDs.back(); spareIDs.pop_back(); }
+          else ev->id = nextID++;
+          ev->time = calc_time(ev->beat);
+          beatEvents.insert(ev);
+          continue;
+        }
         Event* e1 = new Event(beat + n.offset, EV_NOTE_START, n.ratio);
         Event* e2 = new Event(beat + n.offset + n.length, EV_NOTE_END);
         e1->profile = e2->profile = n.profile;
         e1->gainDb = n.gainDb;
+        e1->word = n.word;
         if (!spareIDs.empty()) {
           e1->id = e2->id = spareIDs.back();
           spareIDs.pop_back();
@@ -1620,20 +1811,26 @@ struct Canvas2D {
       if (!clipboard.empty()) empty = false;
     }
 
-    // Box select: Shift + left-drag in the notes. Corners in world space
-    // (seconds, octaves), so the box stays put while panning.
+    // Box select: Shift + left-drag in the notes or the perc strip. Corners
+    // in world space (seconds, octaves), so the box stays put while panning.
+    // In the perc strip only the x (time) is used, and the box covers whole
+    // lanes, from laneA to laneB.
     struct BoxSelect {
       bool active = false;
       Vec2 a{0, 0}, b{0, 0};
+      bool perc = false;
+      int laneA = 0, laneB = 0;
     } box;
 
-    // Notes picked up with m: they follow the cursor in time (keeping their
-    // pitches and spacing) until a click puts them down. Esc cancels.
+    // Notes and blips picked up with m: they follow the cursor in time
+    // (keeping their pitches, lanes and spacing) until a click puts them
+    // down. Esc cancels.
     struct MoveSel {
       bool active = false;
       float anchorBeat = 0.0f;       // snapped beat the cursor was at on m
-      std::vector<Event*> starts;    // note starts
+      std::vector<Event*> starts;    // note starts and blips
     } moveSel;
+    float moveDelta = 0.0f;          // beats the picked-up events would move, this frame
 
     // Set after a click has been used up (e.g. putting moved notes down), so
     // holding the button doesn't then go on to start a note. Cleared on release.
@@ -1665,22 +1862,33 @@ struct Canvas2D {
       c->origin = e->origin;
       c->selected = e->selected;
       c->gainDb = e->gainDb;
+      c->word = e->word;
       c->profile = e->profile;
       c->id = e->id;
       return c;
     }
 
-    // Shifts notes (given by their starts) by delta beats
+    // Shifts notes (given by their starts) and blips by delta beats
     void moveNotes(const std::vector<Event*>& starts, float delta) {
       std::map<Event*, Event*> moved;   // old -> new
       for (Event* s : starts) {
         if (!hasEvent(s)) continue;
+        if (s->type == EV_PERC) { moved[s] = cloneEventAt(s, s->beat + delta); continue; }
         Event* end = noteEndOf(s);
         if (!end) continue;
         moved[s] = cloneEventAt(s, s->beat + delta);
         moved[end] = cloneEventAt(end, end->beat + delta);
       }
       if (moved.empty()) return;
+      // Blips that moved blips land on are replaced
+      std::vector<Event*> moving;
+      for (auto& [o, n] : moved) moving.push_back(o);
+      std::vector<Event*> covered;
+      for (auto& [o, n] : moved)
+        if (o->type == EV_PERC)
+          for (Event* c : blipsAt(o->profile, n->beat, moving))
+            if (std::find(covered.begin(), covered.end(), c) == covered.end()) covered.push_back(c);
+      deleteBlips(covered);
       std::vector<Event*> old;
       for (auto& [o, n] : moved) { beatEvents.remove_event(o); old.push_back(o); }
       for (auto& [o, n] : moved) beatEvents.insert(n);
@@ -1712,6 +1920,34 @@ struct Canvas2D {
           }
         }
         previous = f;
+      }
+    }
+
+    // Blips on `track` at `beat`, other than those in `keep`. A blip put
+    // down (moved or pasted) replaces these, so a lane never has two at
+    // one beat (which would trigger it twice).
+    std::vector<Event*> blipsAt(int track, float beat, const std::vector<Event*>& keep) {
+      std::vector<Event*> out;
+      for (Event* e = beatEvents.get_first(); e; e = next(e))
+        if (e->type == EV_PERC && e->profile == track && std::abs(e->beat - beat) < 1e-4f &&
+            std::find(keep.begin(), keep.end(), e) == keep.end())
+          out.push_back(e);
+      return out;
+    }
+
+    void deleteBlips(const std::vector<Event*>& blips) {
+      std::vector<Event*> removed;
+      for (Event* b : blips) {
+        if (!hasEvent(b)) continue;
+        beatEvents.remove_event(b);
+        removed.push_back(b);
+      }
+      beatEvents.ordered = false;
+      forgetEvents(removed);
+      if (moveSel.active) {
+        auto& v = moveSel.starts;
+        v.erase(std::remove_if(v.begin(), v.end(), [&](Event* e) { return !hasEvent(e); }), v.end());
+        if (v.empty()) moveSel = {};
       }
     }
 
@@ -1790,6 +2026,7 @@ struct Canvas2D {
       selectFirst = true;
       originEv = nullptr;
       gainEdit = {};
+      wordEdit = {};
     }
 
     // ---- Undo / redo ----
@@ -1810,6 +2047,7 @@ struct Canvas2D {
       uint32_t id;
       int origin;           // index of the origin note in the snapshot, -1 = none
       uint64_t clipStart;   // EV_AUDIO_START: its clip's startSample
+      std::string word;
     };
     using Snapshot = std::vector<EventSnap>;
     static constexpr size_t UNDO_LIMIT = 5;
@@ -1829,7 +2067,7 @@ struct Canvas2D {
         const Clip* c = e->type == EV_AUDIO_START ? clipOf(e) : nullptr;
         s.push_back({e->beat, e->time, e->string_expr, e->ratio, e->beatL, e->beatR,
                      e->num, e->den, e->selected, e->gainDb, e->profile, e->type, e->id,
-                     o == index.end() ? -1 : o->second, c ? c->startSample : 0});
+                     o == index.end() ? -1 : o->second, c ? c->startSample : 0, e->word});
       }
       return s;
     }
@@ -1850,6 +2088,7 @@ struct Canvas2D {
         if (n.den != 0) e->primeFactors = getPrimeFactors(n.den);
         e->selected = n.selected;
         e->gainDb = n.gainDb;
+        e->word = n.word;
         e->profile = n.profile;
         e->id = n.id;
         if (n.type != EV_AUDIO_START && n.type != EV_AUDIO_END) maxID = std::max(maxID, n.id);
@@ -2048,13 +2287,213 @@ struct Canvas2D {
       float grab = 0.0f;   // move: cursor beat minus clip start beat when grabbed
     } clipEdit;
 
+    // ---- Spectrogram overlay ----
+    // o over a clip draws its spectrogram over the notes, stretched so its
+    // time and pitch line up with the canvas's. One clip at a time: o over
+    // the same clip, or anywhere off a clip, hides it.
+    struct SpectroOverlay {
+      int track = -1;                        // the clip, g_clips[track][clip]; -1 = none
+      uint32_t clip = 0;
+      std::unique_ptr<SpectrogramJob> job;   // while it's being computed
+      PitchSpectrogram spec;                 // the texture's layout (pixels dropped)
+      int tex = -1;                          // the renderer's texture; -1 = not uploaded
+    } spectro;
+    uint32_t maxTextureSize = 4096;          // the renderer's, set by the main loop
+    std::vector<int> spectroTexToFree;       // the renderer frees these at the next poll
+
+    void hideSpectrogram() {
+      spectro.job.reset();   // cancels it if it's still going
+      if (spectro.tex >= 0) spectroTexToFree.push_back(spectro.tex);
+      spectro.tex = -1;
+      spectro.spec = {};
+      spectro.track = -1;
+    }
+
+    void toggleSpectrogram(const ClipSpan& sp) {
+      const bool same = spectro.track == sp.start->profile && spectro.clip == sp.start->id;
+      hideSpectrogram();
+      if (same) return;
+      showSpectrogram(sp);
+    }
+
+    void showSpectrogram(const ClipSpan& sp) {
+      hideSpectrogram();
+      if (!engine) return;
+      std::vector<float> samples;
+      std::string file;
+      {
+        std::lock_guard<std::mutex> lock(g_clipsMutex);
+        const Clip* c = clipOf(sp.start);
+        if (!c || c->samples.empty()) return;
+        samples = c->samples;
+        file = c->file;
+      }
+      spectro.track = sp.start->profile;
+      spectro.clip = sp.start->id;
+      spectro.job = std::make_unique<SpectrogramJob>(std::move(samples), engine->sampleRate,
+                                                     (int)std::min<uint32_t>(maxTextureSize, 16384));
+      notice = "Spectrogram of " + std::filesystem::path(file).filename().string() + ": computing...";
+    }
+
+    // ---- Live spectrogram ----
+    // While recording, the input's spectrogram is drawn over the notes as it
+    // comes in, from where recording started (each pass round a loop starts
+    // again there). When the take is finished it hands over to the finished
+    // clip's spectrogram, scaled to the clip and complete to its end.
+    struct LiveSpectro {
+      std::unique_ptr<LiveSpectrogram> an;
+      int pass = -1;
+      std::vector<int> tiles;      // the renderer's texture per tile (-1: none)
+      int uploaded = 0;            // columns before this are final on the GPU
+      bool handingOver = false;    // take finished: kept until the clip's spectrogram is up
+      double startTime = 0.0;      // seconds: where the pass's first sample is heard
+    } live;
+
+    void endLiveSpectrogram() {
+      for (int t : live.tiles)
+        if (t >= 0) spectroTexToFree.push_back(t);
+      live = {};
+    }
+
+    // Main loop, every pass while recording: analyses the new input of the
+    // current pass (x: its samples from its first beat, heard at startTime)
+    // and uploads it
+    void updateLiveSpectrogram(VulkanRenderer& r, const float* x, size_t n, int pass, double startTime) {
+      if (!engine) return;
+      if (!live.an || live.pass != pass || live.handingOver) {
+        endLiveSpectrogram();
+        live.an = std::make_unique<LiveSpectrogram>(engine->sampleRate, (int)std::min<uint32_t>(maxTextureSize, 8192));
+        live.pass = pass;
+      }
+      live.startTime = startTime;
+      if (!x || n == 0) return;
+      LiveSpectrogram& an = *live.an;
+      an.advance(x, n);
+
+      const int tw = an.tileWidth(), h = an.layout().height;
+      const int c0 = live.uploaded, c1 = an.doneMax();
+      for (int t = c0 / tw; c1 > c0 && t <= (c1 - 1) / tw; t++) {
+        while ((int)live.tiles.size() <= t) live.tiles.push_back(-1);
+        if (live.tiles[t] < 0) live.tiles[t] = r.createSpectrogram(tw, h);
+        const uint8_t* px = an.tile(t);
+        if (live.tiles[t] < 0 || !px) continue;   // out of textures: the rest isn't shown
+        const int a = std::max(c0, t * tw), b = std::min(c1, (t + 1) * tw);
+        r.updateSpectrogram(live.tiles[t], a - t * tw, b - a, px + (a - t * tw), (size_t)tw);
+      }
+      live.uploaded = an.doneMin();
+      an.releaseBefore(live.uploaded);
+    }
+
+    // Main loop, while nothing is being recorded or finished: drops a live
+    // spectrogram that has nothing to hand over to
+    void idleLiveSpectrogram() {
+      if (live.an && !live.handingOver) endLiveSpectrogram();
+    }
+
+    // Main loop, when a take has been turned into clips: shows the clip made
+    // from `file` (the last pass), which replaces the live one once it's ready
+    void finishLiveSpectrogram(const std::string& file) {
+      if (!live.an) return;
+      for (const ClipSpan& sp : clipSpans()) {
+        const Clip* c = clipOf(sp.start);
+        if (c && c->file == file) {
+          showSpectrogram(sp);
+          notice.clear();   // the status keeps saying what was recorded
+          live.handingOver = true;
+          return;
+        }
+      }
+      endLiveSpectrogram();
+    }
+
+    // Main loop, every iteration: uploads a finished spectrogram and frees
+    // hidden ones. True if the picture changed.
+    bool pollSpectrogram(VulkanRenderer& r) {
+      bool changed = false;
+      if (spectro.job && spectro.job->done()) {
+        spectro.spec = spectro.job->take();
+        spectro.job.reset();
+        if (spectro.spec.width > 0) spectro.tex = r.createSpectrogram(spectro.spec.width, spectro.spec.height);
+        if (spectro.tex < 0) {
+          hideSpectrogram();
+        } else {
+          r.updateSpectrogram(spectro.tex, 0, spectro.spec.width, spectro.spec.px.data(), (size_t)spectro.spec.width);
+          spectro.spec.px = {};
+          if (!live.handingOver) notice = "Spectrogram shown (o over the clip again to hide it)";
+        }
+        if (live.handingOver) endLiveSpectrogram();
+        changed = true;
+      }
+      if (live.handingOver && !spectro.job) {   // the clip's spectrogram was hidden or failed
+        endLiveSpectrogram();
+        changed = true;
+      }
+      for (int t : spectroTexToFree) r.destroySpectrogram(t);
+      changed |= !spectroTexToFree.empty();
+      spectroTexToFree.clear();
+      return changed;
+    }
+
+    // Draws a spectrogram texture holding columns [col0, col0 + cols) of an
+    // image laid out as L, whose column 0 is centred on time tCentre0, over
+    // times [tA, tB] and the pitches it covers, cut to the notes area
+    void drawSpectrogramTexture(VulkanRenderer& r, Vec2 topLeft, Vec2 bottomRight, int tex,
+                                const PitchSpectrogram& L, int col0, int cols, double tCentre0,
+                                double tA, double tB, float opacity) {
+      if (tex < 0 || cols <= 0) return;
+      // Texel edge e (in columns) is at time tCentre0 + (e - 0.5) * secPerCol
+      const double secPerCol = (double)L.hop / L.sampleRate;
+      auto u = [&](double t) { return (float)(((t - tCentre0) / secPerCol + 0.5 - col0) / cols); };
+      // Canvas octaves are log2(Hz / c4) + 4
+      const double toOct = 4.0 - std::log2((double)c4);
+
+      const Vec2 wTop = screenToWorld(topLeft, topLeft), wBottom = screenToWorld(topLeft, bottomRight);
+      const double texStart = tCentre0 + (col0 - 0.5) * secPerCol, texEnd = texStart + cols * secPerCol;
+      const double t0 = std::max({tA, texStart, (double)wTop.x}), t1 = std::min({tB, texEnd, (double)wBottom.x});
+      const double o0 = std::max<double>(L.log2Lo + toOct, wBottom.y), o1 = std::min<double>(L.log2Hi() + toOct, wTop.y);
+      if (t1 <= t0 || o1 <= o0) return;
+
+      const Vec2 a = worldToScreen(topLeft, {(float)t0, (float)o0});
+      const Vec2 b = worldToScreen(topLeft, {(float)t1, (float)o1});
+      r.drawSpectrogram(tex, a.x, a.y, b.x, b.y, u(t0), (float)L.vAtLog2(o0 - toOct), u(t1),
+                        (float)L.vAtLog2(o1 - toOct), opacity);
+    }
+
+    // The clip overlay (the clip as trimmed, where it plays) and the live one
+    void drawSpectrogramOverlay(VulkanRenderer& r, Vec2 topLeft, Vec2 bottomRight) {
+      if (!engine) return;
+      const double sr = engine->sampleRate;
+      if (spectro.tex >= 0) {
+        ClipSpan sp;
+        for (const ClipSpan& c : clipSpans())
+          if (c.start->profile == spectro.track && c.start->id == spectro.clip) { sp = c; break; }
+        // The clip's sample n plays at start->time + (n - startSample) / sampleRate
+        if (const Clip* c = clipOf(sp.start))   // (if it's deleted, undo brings it back)
+          drawSpectrogramTexture(r, topLeft, bottomRight, spectro.tex, spectro.spec, 0, spectro.spec.width,
+                                 sp.start->time - c->startSample / sr, sp.start->time, sp.end->time, 0.85f);
+      }
+      if (live.an) {
+        // The pass's sample n is heard at startTime + n / sampleRate
+        const LiveSpectrogram& an = *live.an;
+        const PitchSpectrogram& L = an.layout();
+        const double secPerCol = (double)L.hop / L.sampleRate;
+        const double tEnd = live.startTime + (an.doneMax() - 0.5) * secPerCol;
+        for (int t = 0; t < (int)live.tiles.size(); t++)
+          drawSpectrogramTexture(r, topLeft, bottomRight, live.tiles[t], L, t * an.tileWidth(), an.tileWidth(),
+                                 live.startTime, live.startTime, tEnd, 0.85f);
+      }
+    }
+
     // Recording indicator, set by the main loop
     bool recording = false;
     float recordStartTime = 0.0f;
 
     // Esc: stops trimming / moving a clip, moving notes, or a selection box
     bool cancelEdit() {
-      if (clipEdit.mode == CLIP_NONE && !moveSel.active && !box.active) return false;
+      if (clipEdit.mode == CLIP_NONE && !moveSel.active && !box.active && !autoMove.active &&
+          autoEdit.mode != AUTO_DRAG_BOX) return false;
+      if (autoEdit.mode == AUTO_DRAG_BOX) autoEdit = {};
+      autoMove = {};
       clipEdit = {};
       moveSel = {};
       box = {};
@@ -2253,6 +2692,33 @@ struct Canvas2D {
           root = simplifyR(root);
         }
         return root;
+    }
+
+    // Scale mode: a line across the window at every degree of the scale, in
+    // every octave on screen (the 1s brighter). Returns the degree nearest
+    // to octave y, or {0, 0} if none is on screen.
+    Ratio drawScale(VulkanRenderer& renderer, Vec2 topLeft, Vec2 bottomRight, float y) {
+      static const Ratio major[] = {{1, 1}, {9, 8}, {5, 4}, {4, 3}, {3, 2}, {5, 3}, {15, 8}};
+      static const Ratio minor[] = {{1, 1}, {9, 8}, {6, 5}, {4, 3}, {3, 2}, {8, 5}, {9, 5}};
+      const Ratio* degrees = scaleMinor ? minor : major;
+      const float bottom = screenToWorld(topLeft, bottomRight).y, top = screenToWorld(topLeft, topLeft).y;
+      Ratio octave = scaleRoot;   // the 1 of the octave being drawn
+      for (int i = 0; i < 40 && ratio_to_octave(octave) > bottom; i++) octave = multiplyR(octave, {1, 2});
+      Ratio nearest{0, 0};
+      float best = 1e9f;
+      for (int i = 0; i < 40 && ratio_to_octave(octave) <= top; i++) {
+        for (int d = 0; d < 7; d++) {
+          Ratio r = multiplyR(octave, degrees[d]);
+          float oct = ratio_to_octave(r);
+          if (oct < bottom || oct > top) continue;
+          float sy = worldToScreen(topLeft, {0.0f, oct}).y;
+          if (d == 0) addCanvasRect(renderer, topLeft, bottomRight, topLeft.x, sy, bottomRight.x - topLeft.x, 1, 0.55, 0.8, 1.0);
+          else        addCanvasRect(renderer, topLeft, bottomRight, topLeft.x, sy, bottomRight.x - topLeft.x, 1, 0.22, 0.32, 0.42);
+          if (std::abs(oct - y) < best) { best = std::abs(oct - y); nearest = r; }
+        }
+        octave = multiplyR(octave, {2, 1});
+      }
+      return nearest;
     }
 
     Ratio snapRootHarmonics(Vec2 unsnappedHoverW, Ratio root) {
@@ -2515,7 +2981,7 @@ struct Canvas2D {
     int  globalLane = -1;  // GlobalLane being shown instead of the track's lane, or -1
     int  lastClick = 0;   // click as of the previous draw, to tell presses from holds
 
-    enum AutoDrag { AUTO_DRAG_NONE, AUTO_DRAG_POINT, AUTO_DRAG_PENCIL, AUTO_DRAG_VELOCITY };
+    enum AutoDrag { AUTO_DRAG_NONE, AUTO_DRAG_POINT, AUTO_DRAG_PENCIL, AUTO_DRAG_VELOCITY, AUTO_DRAG_BOX };
     struct AutoEdit {
       AutoDrag mode = AUTO_DRAG_NONE;
       int      track = -1, plugin = 0;
@@ -2523,7 +2989,22 @@ struct Canvas2D {
       size_t   point = 0;               // point being dragged (velocity: the hit's id)
       float    lo = 0, hi = 0, last = 0; // pencil: beats the stroke has covered, and where it is
       float    lastX = 0;               // velocity: cursor x on the previous draw
+      float    boxBeat = 0, boxValue = 0; // box select: the corner it started from
     } autoEdit;
+
+    // Selected points of one automation lane (Shift+drag), kept by beat
+    // since indices shift as points come and go. c copies them, v pastes,
+    // m picks them up to move (click puts them down), d deletes them.
+    struct AutoSel {
+      int key = INT32_MIN, plugin = 0;
+      uint32_t param = 0;
+      std::vector<float> beats;   // sorted
+    } autoSel;
+    std::vector<AutoPoint> autoClip;   // copied points, beats relative to the first
+    struct AutoMove {
+      bool active = false;
+      float anchorBeat = 0, anchorValue = 0;   // cursor when m was pressed
+    } autoMove;
 
     // Parameter picker, opened by the button on the track's row. Typing filters it.
     struct PickerEntry { int plugin; uint32_t param; std::string name; };
@@ -2540,6 +3021,7 @@ struct Canvas2D {
       if (t < 0 || t >= (int)g_tracks.size()) return;
       picker.open = true;
       picker.track = t;
+      picker.entries.push_back({AUTO_TRACK_GAIN, 0, "Gain"});
       if (g_tracks[t].type != TrackType::Audio)
         picker.entries.push_back({AUTO_VELOCITY, 0, "Velocity"});
       if (!engine) return;
@@ -2567,7 +3049,7 @@ struct Canvas2D {
         tr.autoPlugin = e.plugin;
         tr.autoParam = e.param;
         tr.autoName = e.name;
-        if (e.plugin >= 0) ensureAutoLane(t, e.plugin, e.param, e.name);
+        if (e.plugin >= 0 || e.plugin == AUTO_TRACK_GAIN) ensureAutoLane(t, e.plugin, e.param, e.name);
       }
       picker = {};
     }
@@ -2642,6 +3124,7 @@ struct Canvas2D {
         std::string title;
         std::function<std::string(float)> valueText;
         float idleValue = 0.0f;      // shown as a dashed line while the lane is empty
+        bool idleAlways = false;     // keep the dashed line with points too; snapping lands on it exactly
         std::string emptyHint;
         float tolerance = 0.01f;     // how far simplifying a drawn stroke may stray
         bool snap = false;           // points go on rhythm divisions and whole numbers, unless Shift
@@ -2660,7 +3143,9 @@ struct Canvas2D {
       };
       auto valueUnder = [&](float y) {
         float val = valueAtY(y);
-        return free ? val : valueFromTempo(std::round(tempoFromValue(val)));
+        if (free) return val;
+        if (v.idleAlways && std::abs(y - yOf(v.idleValue)) < 6.0f) return v.idleValue;   // on the dashed line
+        return valueFromTempo(std::round(tempoFromValue(val)));
       };
       bool finished = false;
       if (v.gridLabels)
@@ -2676,11 +3161,98 @@ struct Canvas2D {
         float d = std::hypot(xOfBeat(topLeft, pts[i].beat) - hover.x, yOf(pts[i].value) - hover.y);
         if (d < best) { best = d; hoverPt = (int)i; }
       }
-      if (hoverPt >= 0 && autoEdit.mode == AUTO_DRAG_NONE && containsKey(keys, 'd')) {
+      // ---- Selection: which lane it's on, and dropping points that have gone ----
+      if (autoSel.key != v.key || autoSel.plugin != v.plugin || autoSel.param != v.param) {
+        autoSel = {v.key, v.plugin, v.param, {}};
+        autoMove = {};
+      }
+      auto findPt = [&](float b) -> int {   // index of the point at beat b, or -1
+        auto it = std::lower_bound(pts.begin(), pts.end(), b - 1e-5f,
+                                   [](const AutoPoint& p, float x) { return p.beat < x; });
+        return it != pts.end() && std::abs(it->beat - b) < 1e-5f ? (int)(it - pts.begin()) : -1;
+      };
+      auto& sel = autoSel.beats;
+      sel.erase(std::remove_if(sel.begin(), sel.end(), [&](float b) { return findPt(b) < 0; }), sel.end());
+      if (sel.empty()) autoMove = {};
+      auto isSel = [&](float b) {
+        auto it = std::lower_bound(sel.begin(), sel.end(), b - 1e-5f);
+        return it != sel.end() && std::abs(*it - b) < 1e-5f;
+      };
+      // Puts points down, replacing what was in the beats they span; they become the selection
+      auto placePoints = [&](const std::vector<AutoPoint>& np) {
+        if (np.empty()) return;
+        float lo = np.front().beat, hi = np.back().beat;
+        pts.erase(std::remove_if(pts.begin(), pts.end(),
+                                 [&](const AutoPoint& p) { return p.beat > lo - 1e-5f && p.beat < hi + 1e-5f; }),
+                  pts.end());
+        sel.clear();
+        for (const AutoPoint& p : np) { putAutoPoint(pts, p.beat, p.value); sel.push_back(p.beat); }
+        std::sort(sel.begin(), sel.end());
+      };
+      const bool idle = autoEdit.mode == AUTO_DRAG_NONE && !autoMove.active;
+      bool consumed = false;   // the press was used up here
+
+      // d: delete the selection, or the point under the cursor
+      if (hovered && idle && containsKey(keys, 'd')) {
         std::lock_guard<std::mutex> lock(g_automationMutex);
-        pts.erase(pts.begin() + hoverPt);
+        if (!sel.empty()) {
+          pts.erase(std::remove_if(pts.begin(), pts.end(), [&](const AutoPoint& p) { return isSel(p.beat); }),
+                    pts.end());
+          sel.clear();
+          finished = true;
+        } else if (hoverPt >= 0) {
+          pts.erase(pts.begin() + hoverPt);
+          finished = true;
+        }
+        hoverPt = -1;
+      }
+      // c: copy the selection, or the point under the cursor
+      if (hovered && idle && containsKey(keys, 'c')) {
+        std::vector<AutoPoint> cp;
+        for (const AutoPoint& p : pts) if (isSel(p.beat)) cp.push_back(p);
+        if (cp.empty() && hoverPt >= 0) cp.push_back(pts[hoverPt]);
+        if (!cp.empty()) {
+          float b0 = cp.front().beat;
+          for (AutoPoint& p : cp) p.beat -= b0;
+          autoClip = std::move(cp);
+        }
+      }
+      // v: paste the copied points from the cursor on
+      if (hovered && idle && containsKey(keys, 'v') && !autoClip.empty()) {
+        float b = beatUnder(hover.x);
+        std::vector<AutoPoint> np = autoClip;
+        for (AutoPoint& p : np) p.beat += b;
+        std::lock_guard<std::mutex> lock(g_automationMutex);
+        placePoints(np);
         hoverPt = -1;
         finished = true;
+      }
+      // m: pick up the selection (or the point under the cursor) to move it
+      if (hovered && idle && containsKey(keys, 'm')) {
+        if (sel.empty() && hoverPt >= 0) sel.push_back(pts[hoverPt].beat);
+        if (!sel.empty()) autoMove = {true, beatUnder(hover.x), valueUnder(hover.y)};
+      }
+      // Where the picked-up points would go: same shape, shifted in time and value
+      std::vector<AutoPoint> moved;
+      if (autoMove.active) {
+        std::vector<AutoPoint> src;
+        for (const AutoPoint& p : pts) if (isSel(p.beat)) src.push_back(p);
+        float vMin = 1, vMax = 0;
+        for (const AutoPoint& p : src) { vMin = std::min(vMin, p.value); vMax = std::max(vMax, p.value); }
+        float db = std::max(beatUnder(hover.x) - autoMove.anchorBeat, -src.front().beat);   // not before 0
+        float dv = std::clamp(valueUnder(hover.y) - autoMove.anchorValue, -vMin, 1.0f - vMax);
+        for (AutoPoint p : src) { p.beat += db; p.value += dv; moved.push_back(p); }
+        if (hovered && pressed) {
+          std::lock_guard<std::mutex> lock(g_automationMutex);
+          pts.erase(std::remove_if(pts.begin(), pts.end(), [&](const AutoPoint& p) { return isSel(p.beat); }),
+                    pts.end());
+          placePoints(moved);
+          moved.clear();
+          autoMove = {};
+          hoverPt = -1;
+          finished = true;
+          consumed = true;
+        }
       }
       if (v.typed && hovered && autoEdit.mode == AUTO_DRAG_NONE && containsKey(keys, 'g')) {
         gainEdit = {};
@@ -2689,7 +3261,12 @@ struct Canvas2D {
         gainEdit.beat = hoverPt >= 0 ? pts[hoverPt].beat : beatUnder(hover.x);
       }
 
-      if (hovered && pressed) {
+      if (consumed || autoMove.active) {
+      } else if (hovered && pressed && hoverPt < 0 && (SDL_GetModState() & KMOD_SHIFT)) {
+        autoEdit = {AUTO_DRAG_BOX, v.key, v.plugin, v.param};
+        autoEdit.boxBeat = beatAtX(topLeft, hover.x);
+        autoEdit.boxValue = valueAtY(hover.y);
+      } else if (hovered && pressed) {
         float b = beatUnder(hover.x);
         if (hoverPt >= 0) {
           autoEdit = {AUTO_DRAG_POINT, v.key, v.plugin, v.param, (size_t)hoverPt};
@@ -2712,11 +3289,30 @@ struct Canvas2D {
           pts[i].value = valueUnder(hover.y);
           hoverPt = (int)i;
         }
+      } else if (autoEdit.mode == AUTO_DRAG_BOX) {
+        float bx = xOfBeat(topLeft, autoEdit.boxBeat), by = yOf(autoEdit.boxValue);
+        float l = std::min(bx, hover.x) - 4, rr = std::max(bx, hover.x) + 4;
+        float lo = std::min(by, hover.y) - 4, hi = std::max(by, hover.y) + 4;
+        if (!held) {
+          sel.clear();
+          for (const AutoPoint& p : pts) {
+            float x = xOfBeat(topLeft, p.beat), y = yOf(p.value);
+            if (x >= l && x <= rr && y >= lo && y <= hi) sel.push_back(p.beat);
+          }
+          autoEdit = {};
+        } else {
+          const ui::Color bc{0.95f, 0.85f, 0.3f};
+          rect(l + 4, lo + 4, rr - l - 8, 1, bc);
+          rect(l + 4, hi - 4, rr - l - 8, 1, bc);
+          rect(l + 4, lo + 4, 1, hi - lo - 8, bc);
+          rect(rr - 4, lo + 4, 1, hi - lo - 8, bc);
+        }
       } else if (autoEdit.mode == AUTO_DRAG_PENCIL) {
         std::lock_guard<std::mutex> lock(g_automationMutex);
         if (!held) {
           simplifyAutoPoints(pts, autoEdit.lo, autoEdit.hi, v.tolerance);
           autoEdit = {};
+          hoverPt = -1;   // indices changed
           finished = true;
         } else if (hovered) {
           // The stroke replaces whatever it passes over
@@ -2743,6 +3339,10 @@ struct Canvas2D {
           prevY = y;
         }
         if (lane.held) text("Recording...", x1 + 6, yt - 36, 13.0f, glm::vec4(1.0f, 0.5f, 0.5f, 1.0f));
+        if (v.idleAlways) {
+          float y = yOf(v.idleValue);
+          for (float px = x1; px < x2; px += 10.0f) rect(px, y, 5, 1, {0.45f, 0.45f, 0.5f});
+        }
       } else {
         float y = yOf(v.idleValue);
         for (float px = x1; px < x2; px += 10.0f) rect(px, y, 5, 1, {0.45f, 0.45f, 0.5f});
@@ -2752,9 +3352,28 @@ struct Canvas2D {
         float x = xOfBeat(topLeft, pts[i].beat);
         if (x < x1 || x > x2) continue;
         bool hot = (int)i == hoverPt;
+        if (isSel(pts[i].beat)) {
+          r.addCircle(x, yOf(pts[i].value), 6.0f, 0.95f, 0.85f, 0.3f);
+          r.addCircle(x, yOf(pts[i].value), 3.5f, 0.1f, 0.1f, 0.1f);
+        }
         if (hot) r.addCircle(x, yOf(pts[i].value), 5.0f, 0.95f, 0.95f, 0.95f);
         else     r.addCircle(x, yOf(pts[i].value), 3.0f, tc.r, tc.g, tc.b);
       }
+      // Points being moved: where they'd land, joined up
+      for (size_t i = 0; i < moved.size(); i++) {
+        float x = xOfBeat(topLeft, moved[i].beat), y = yOf(moved[i].value);
+        if (i > 0) {
+          float px = xOfBeat(topLeft, moved[i - 1].beat), py = yOf(moved[i - 1].value);
+          for (float sx = std::max(px, x1); sx < std::min(x, x2); sx += 1.0f) {
+            float yy = py + (y - py) * (sx - px) / std::max(x - px, 1e-3f);
+            rect(sx, yy, 1, 1, {0.95f, 0.95f, 0.95f});
+          }
+        }
+        if (x >= x1 && x <= x2) r.addCircle(x, y, 4.0f, 0.95f, 0.95f, 0.95f);
+      }
+      if (autoMove.active)
+        text("Moving " + std::to_string(moved.size()) + " point" + (moved.size() == 1 ? "" : "s") +
+             ": click to put down, Esc to cancel", x1 + 70, yt - 36, 13.0f, glm::vec4(0.95f, 0.85f, 0.3f, 1.0f));
 
       // Value under the cursor (or of the point being moved)
       if (hovered) {
@@ -2776,11 +3395,12 @@ struct Canvas2D {
         view.key = -2 - globalLane;
         view.color = tempo ? ui::Color{0.95f, 0.75f, 0.3f} : ui::Color{0.4f, 0.85f, 0.6f};
         view.typed = view.gridLabels = true;
-        std::string hints = "    click / drag: draw  |  drag a point: move  |  g: type a value  |  d: delete point";
-        if (tempo) hints += "  |  Shift: don't snap";
+        std::string hints = "    click / drag: draw  |  drag a point: move  |  g: type a value  |  Shift+drag: select  |  c / v: copy / paste  |  m: move  |  d: delete";
+        if (tempo) hints += "  |  dashed line: base tempo (snaps to it)  |  Shift: don't snap";
         view.title = std::string(tempo ? "Tempo" : "Master gain") + " (global)" + hints + "  |  Tab: back to notes";
         if (tempo) {
           view.idleValue = valueFromTempo(g_baseBpm);
+          view.idleAlways = true;   // the base tempo, to start a change from where the song was
           view.emptyHint = "No tempo changes yet: the BPM slider sets the tempo until the first point goes in";
           view.tolerance = 0.002f;
           view.snap = true;
@@ -2881,6 +3501,31 @@ struct Canvas2D {
         return;
       }
 
+      // ---- The track's gain ----
+      if (tr.autoPlugin == AUTO_TRACK_GAIN) {
+        LaneView view;
+        view.lane = ensureAutoLane(t, AUTO_TRACK_GAIN, 0, "Gain");
+        if (!view.lane) return;
+        view.key = t;
+        view.plugin = AUTO_TRACK_GAIN;
+        view.color = tc;
+        view.gridLabels = true;
+        view.title = title + "    click / drag: draw  |  drag a point: move  |  Shift+drag: select  |  c / v: copy / paste  |  m: move  |  d: delete  |  Tab: back to notes";
+        view.idleValue = valueFromTrackDb(tr.gainDb);
+        view.emptyHint = "No gain automation yet: click or drag to draw some, or turn on Rec and move the "
+                         "track's fader while playing. While the lane has points it sets the track's gain.";
+        view.tolerance = 0.004f;
+        view.valueText = [](float v) {
+          float db = trackDbFromValue(v);
+          if (db <= TRACK_GAIN_MIN_DB) return std::string("silent");
+          char buf[16];
+          std::snprintf(buf, sizeof buf, "%+.1f dB", db);
+          return std::string(buf);
+        };
+        editLane(view);
+        return;
+      }
+
       // ---- A plugin parameter ----
       if (tr.autoPlugin < 0) {
         text(title + "    pick a parameter with the Auto button on the track  |  Tab: back to notes", x1 + 6, yt - 18, 13.0f, bright);
@@ -2895,7 +3540,7 @@ struct Canvas2D {
       view.param = tr.autoParam;
       view.color = tc;
       view.title = title + (plug ? "" : " (plugin not loaded)") +
-                   "    click / drag: draw  |  drag a point: move  |  d: delete point  |  Tab: back to notes";
+                   "    click / drag: draw  |  drag a point: move  |  Shift+drag: select  |  c / v: copy / paste  |  m: move  |  d: delete  |  Tab: back to notes";
       view.idleValue = plug ? (float)plug->paramValue(tr.autoParam) : 0.0f;
       view.emptyHint = "No automation yet: click or drag to draw some, or turn on Rec and move the control in the plugin while playing";
       const uint32_t param = tr.autoParam;
@@ -2939,7 +3584,8 @@ struct Canvas2D {
         if (hot) r.addRect(x1, bottom, x2 - x1, rowH, 0.25f, 0.25f, 0.32f);
         else if (i % 2) r.addRect(x1, bottom, x2 - x1, rowH, 0.09f, 0.09f, 0.11f);
         const PickerEntry& e = *m[i];
-        const AutoLane* lane = e.plugin >= 0 ? findAutoLane(picker.track, e.plugin, e.param) : nullptr;
+        const AutoLane* lane = e.plugin >= 0 || e.plugin == AUTO_TRACK_GAIN
+                               ? findAutoLane(picker.track, e.plugin, e.param) : nullptr;
         bool has = lane && !lane->points.empty();
         text(e.name + (has ? "   (automated)" : ""), x1 + 10, bottom + 3, 13.0f,
              has ? glm::vec4(0.6f, 0.9f, 0.6f, 1.0f) : glm::vec4(0.9f, 0.9f, 0.9f, 1.0f));
@@ -2999,9 +3645,16 @@ struct Canvas2D {
         // --- Panning with RMB drag ---
         if ((hovered && dx != 0) || (dy != 0)) {
             if (containsKey(keys, '~')) {
-                printf("hi\n");
-                sx += dx;
-                sy += dy;
+                // Zoom about the cursor, by a factor per notch and within
+                // limits, as the strip does. (Adding the wheel delta to the
+                // scale let it reach 0, which made x0 inf/NaN, and go
+                // negative, which mirrored the notes so they ran backwards.)
+                const Vec2 at = hovered ? hover : Vec2{(topLeft.x + bottomRight.x) / 2, (topLeft.y + bottomRight.y) / 2};
+                const Vec2 w = screenToWorld(topLeft, at);
+                sx = std::clamp(sx * std::pow(1.15f, (float)dx / 15.0f), 2.0f, 20000.0f);
+                sy = std::clamp(sy * std::pow(1.15f, (float)dy / 15.0f), 2.0f, 20000.0f);
+                x0 = w.x - (at.x - topLeft.x) / sx;
+                y0 = w.y - (at.y - topLeft.y) / sy;
             } else {
                 // Convert pixel delta → world delta
                 x0 -= dx / sx;
@@ -3040,6 +3693,7 @@ struct Canvas2D {
           else swallowClick = false;
         }
         const bool clickPressed = click == 1 && lastClick != 1;
+        const bool rightPressed = click == 2 && lastClick != 2;
         lastClick = click;
 
         // Compute visible world rect
@@ -3052,6 +3706,9 @@ struct Canvas2D {
         //const float noteCol[3] = { 0.353, 0.63, 1.0 };
         //const float selCol[3] = { 1.0, 1.0, 0.2588 };
         //const float focusCol[3] = { 1.0, 0.63, 0.353 };
+
+        // Under everything else on the canvas
+        drawSpectrogramOverlay(renderer, topLeft, bottomRight);
 
         // Draw playhead
         Vec2 s0 = worldToScreen(topLeft, { playhead_time, wA.y });
@@ -3096,6 +3753,18 @@ struct Canvas2D {
         bool harmHover = false;
         float harmT0 = 0.0f, harmT1 = 0.0f;
 
+        // Scale mode: the scale's lines across the window, under the notes;
+        // the cursor snaps to the nearest
+        if (snap_harmonics && harmMode == HARM_SCALE) {
+          Ratio nearest = drawScale(renderer, topLeft, bottomRight, unsnappedHoverW.y);
+          if (inNotes && nearest.den != 0) {
+            hoverR = nearest;
+            harmHover = true;
+            harmT0 = screenToWorld(topLeft, topLeft).x;
+            harmT1 = screenToWorld(topLeft, bottomRight).x;
+          }
+        }
+
         currentEvsAtCursor.clear();
         std::vector<Event*> noteStarts;
         Event* prevEv = nullptr;
@@ -3103,7 +3772,7 @@ struct Canvas2D {
         float lastNoteEvTime = 0.0f;
         while (currentBeatEv) {
             if (currentBeatEv->type == EV_NOTE_START) {
-                if (snap_harmonics && !snap_foci && !noteStarts.empty() && prevEv && (int)noteStarts.size() > 1) {
+                if (snap_harmonics && harmMode == HARM_CHORD && !noteStarts.empty() && prevEv && (int)noteStarts.size() > 1) {
                   Ratio root = drawFundamental(renderer, topLeft, bottomRight, lastNoteEvTime, currentBeatEv->time, noteStarts);
                   // Snap to harmonics
                   if (unsnappedHoverW.x > lastNoteEvTime && unsnappedHoverW.x < currentBeatEv->time) {
@@ -3118,7 +3787,7 @@ struct Canvas2D {
                 if (currentBeatEv->beat < currentBeat)
                     currentEvsAtCursor.push_back(currentBeatEv);
             } else if (currentBeatEv->type == EV_NOTE_END) {
-                if (snap_harmonics && !snap_foci && (int)noteStarts.size() > 1 && prevEv) {
+                if (snap_harmonics && harmMode == HARM_CHORD && (int)noteStarts.size() > 1 && prevEv) {
                   Ratio root = drawFundamental(renderer, topLeft, bottomRight, lastNoteEvTime, currentBeatEv->time, noteStarts);
                   printf("root ratio: %d/%d\n", root.num, root.den);
                   if (unsnappedHoverW.x > lastNoteEvTime && unsnappedHoverW.x < currentBeatEv->time) {
@@ -3149,6 +3818,13 @@ struct Canvas2D {
                 if (noteEv->selected)   // yellow outline behind the note
                   addCanvasRect(renderer, topLeft, bottomRight, ap.x - 1, ap.y - 3, bp.x - ap.x + 2, 6, 1.0, 1.0, 0.26);
                 addCanvasRect(renderer, topLeft, bottomRight, ap.x, ap.y - 1, bp.x - ap.x, 2, nc.r, nc.g, nc.b);
+                // Its word, just above the start (or the left edge, for a note that started off screen)
+                if (showWords && !noteEv->word.empty() && bp.x > topLeft.x && ap.x < bottomRight.x - 8 &&
+                    ap.y + 3 > bottomRight.y && ap.y + 17 < topLeft.y) {
+                  laneLabels.push_back(noteEv->word);
+                  renderer.addText(laneLabels.back().c_str(), std::max(ap.x + 3, topLeft.x + 2), ap.y + 4, 13.0f,
+                                   glm::vec4(0.95f, 0.95f, 0.95f, 1.0f));
+                }
                 // (A note's gain / velocity is shown in automation mode, under Velocity)
                 if (std::abs(std::floor(noteEv->beat) - noteEv->beat) < 1e-6) {
                   // Draw rhythm line at note start
@@ -3204,7 +3880,7 @@ struct Canvas2D {
             Vec2 bp = worldToScreen(topLeft, { currentBeatEv->time, ratio_to_octave(prevEv->ratio) });
             addCanvasRect(renderer, topLeft, bottomRight, ap.x, ap.y - 1, bp.x - ap.x, 2, 1.0, 0.63, 0.353);
 
-            if (snap_harmonics && snap_foci) {
+            if (snap_harmonics && harmMode == HARM_FOCI) {
               // Draw harmonics of focus and snap if hovered within
               // To not draw out of the canvas
               Vec2 bottom = screenToWorld(topLeft, bottomRight);
@@ -3340,7 +4016,7 @@ struct Canvas2D {
             if (snap_to_grid) {
                 w.y = snap(w.y, snap_y);
             } else if (snap_harmonics) {
-              if (snap_foci) {
+              if (harmMode == HARM_FOCI) {
               }
               else {
                 // Snap to fundamental's harmonics
@@ -3362,10 +4038,14 @@ struct Canvas2D {
                 loop_end = hoverW.x;
               loop_changed = true;
             }
-            if (containsKey(keys, 'h'))
-                snap_foci = !snap_foci;
-            if (containsKey(keys, '-'))
-                inverseHarmony = !inverseHarmony;
+            if (containsKey(keys, 'h')) {
+                harmMode = (HarmMode)((harmMode + 1) % 3);
+                scaleRoot = {1, 1};
+            }
+            if (containsKey(keys, '-')) {
+                if (harmMode == HARM_SCALE) scaleMinor = !scaleMinor;
+                else inverseHarmony = !inverseHarmony;
+            }
             if (containsKey(keys, 's')) {
               // First press marks one end, second press splits the span
               // between the two into `split` equal divisions
@@ -3392,11 +4072,13 @@ struct Canvas2D {
                 pasteNotes(snappedBeat);
             }
             if (containsKey(keys, 'r')) {
-                // Remove the selected notes
+                // Remove the selected notes and blips
                 std::vector<Event*> notes = selectedNotes();
-                if (!notes.empty()) {
+                std::vector<Event*> blips = selectedBlips();
+                if (!notes.empty() || !blips.empty()) {
                   pushUndo();
                   deleteNotes(notes);
+                  deleteBlips(blips);
                 }
             }
         }
@@ -3466,7 +4148,11 @@ struct Canvas2D {
             beatEvents.remove_event(hoverClip.end);
             spans = clipSpans();
             hoverClip = {};
+          } else if (containsKey(keys, 'o')) {
+            toggleSpectrogram(hoverClip);
           }
+        } else if (hovered && containsKey(keys, 'o') && spectro.track >= 0) {
+          hideSpectrogram();
         }
 
         // What e would pick under the cursor: the harmonic line it snapped
@@ -3537,21 +4223,31 @@ struct Canvas2D {
           }
         }
 
-        // c copies the selected notes (or the closest one if none are
-        // selected); g opens the gain box for the same notes
-        if (hovered && (containsKey(keys, 'c') || containsKey(keys, 'g'))) {
+        // c copies the selected notes and blips (or the closest note / the
+        // hovered blip if nothing is selected); g opens the gain box for the
+        // notes
+        if (hovered && containsKey(keys, 'c')) {
+          std::vector<Event*> evs = selectedEvents();
+          if (evs.empty() && closest) evs.push_back(closest);
+          if (evs.empty() && closestBlip) evs.push_back(closestBlip);
+          copyNotes(evs);
+        }
+        // w opens the word box for the closest note
+        if (hovered && containsKey(keys, 'w') && closest) startWordEdit(closest);
+        if (hovered && containsKey(keys, 'g')) {
           std::vector<Event*> notes = selectedNotes();
           if (notes.empty() && closest) notes.push_back(closest);
-          if (containsKey(keys, 'c')) copyNotes(notes);
-          if (containsKey(keys, 'g')) startGainEdit(notes);
+          startGainEdit(notes);
         }
 
-        // m picks up the selected notes (or the closest one) to move them
-        // in time; a click puts them down
-        if (hovered && inNotes && containsKey(keys, 'm') && !moveSel.active && !placing && !dragging && !box.active) {
-          std::vector<Event*> notes = selectedNotes();
-          if (notes.empty() && closest) notes.push_back(closest);
-          if (!notes.empty()) moveSel = {true, snappedBeat, notes};
+        // m picks up the selected notes and blips (or the closest note / the
+        // hovered blip) to move them in time; a click puts them down
+        if (hovered && (inNotes || hoverRegion == Region::Perc) && containsKey(keys, 'm') &&
+            !moveSel.active && !placing && !dragging && !box.active) {
+          std::vector<Event*> evs = selectedEvents();
+          if (evs.empty() && closest) evs.push_back(closest);
+          if (evs.empty() && closestBlip) evs.push_back(closestBlip);
+          if (!evs.empty()) moveSel = {true, snappedBeat, evs};
         }
         if (moveSel.active) {
           auto& v = moveSel.starts;
@@ -3562,8 +4258,10 @@ struct Canvas2D {
           float earliest = moveSel.starts[0]->beat;
           for (Event* s : moveSel.starts) earliest = std::min(earliest, s->beat);
           float delta = std::max(snappedBeat - moveSel.anchorBeat, -earliest);   // not before 0
+          moveDelta = delta;
           // Where they'd land, drawn over everything
           for (Event* s : moveSel.starts) {
+            if (s->type == EV_PERC) continue;   // drawn after the perc strip
             Event* end = noteEndOf(s);
             if (!end) continue;
             float oct = ratio_to_octave(s->ratio);
@@ -3571,7 +4269,7 @@ struct Canvas2D {
             Vec2 bp = worldToScreen(topLeft, {calc_time(end->beat + delta), oct});
             addCanvasRect(renderer, topLeft, bottomRight, ap.x, ap.y - 2, bp.x - ap.x, 4, 0.9f, 0.9f, 0.9f);
           }
-          renderer.addText("Moving notes: click to put down, Esc to cancel", topLeft.x + 3, topLeft.y - 32, 13.0f,
+          renderer.addText("Moving: click to put down, Esc to cancel", topLeft.x + 3, topLeft.y - 32, 13.0f,
                            glm::vec4(0.9f, 0.9f, 0.9f, 1.0f));
           if (hovered && clickPressed) {
             pushUndo();
@@ -3615,6 +4313,9 @@ struct Canvas2D {
               closest->profile != target) {
             pushUndo();
             closest->profile = target;
+            // ...and its end, so the two stay on the same track
+            for (Event* e = next(closest); e; e = next(e))
+              if (e->type == EV_NOTE_END && e->id == closest->id) { e->profile = target; break; }
           }
 
             if (containsKey(keys, 'q')) {
@@ -3626,17 +4327,16 @@ struct Canvas2D {
             }
 
             if (containsKey(keys, 'j')) {
-              // jump the frequency by the amount contained in jump (char* passed to draw())
-              uint32_t num, den;
-              num = den = 0;
-              char * current = jump;
-              bool noVal;
-              num = getNum(current, noVal);
-              current += 1;
-              den = getNum(current, noVal);
-              Ratio jump = {num, den};
-              pushUndo();
-              closest->ratio = simplifyR(multiplyR(jump, closest->ratio));
+              // Jump the note's pitch by the Jump size ("3/2", or "2" for 2/1). An
+              // empty or broken one used to read as 0/0 and leave a silent,
+              // invisible note behind.
+              Ratio by;
+              if (!parseJump(jump, by)) {
+                notice = "j: set Jump size first (e.g. 3/2)";
+              } else {
+                pushUndo();
+                closest->ratio = simplifyR(multiplyR(by, closest->ratio));
+              }
             }
 
             if (containsKey(keys, 'd') || containsKey(keys, 'f') || \
@@ -3653,8 +4353,11 @@ struct Canvas2D {
                 Event* previous = nullptr;
                 if (current && current->type != EV_FOCUS)
                   current = next_type(current, EV_FOCUS);
-                bool deleted = false;
                 while (current) {
+                  // The next focus, found before this one may be taken out of
+                  // the tree (stepping on from a removed event follows stale links)
+                  Event* following = next_type(current, EV_FOCUS);
+                  bool deleted = false;
                   // We can do this because a focus' string_expr is always
                   // copied from the note that was right clicked on
                   if (current->ratio.num == closest->ratio.num && current->ratio.den == closest->ratio.den) {
@@ -3667,14 +4370,13 @@ struct Canvas2D {
                   }
                   if (!deleted)
                     previous = current;
-                  else
-                    deleted = false;
-                  current = next_type(current, EV_FOCUS);
+                  current = following;
                 }
 
                 if (!containsKey(keys, 'd')) {
                   heldProfile = closest->profile;
                   heldGainDb = closest->gainDb;
+                  heldWord = closest->word;
                 }
                 if (containsKey(keys, 'l')) {
                   placing = true;
@@ -3719,7 +4421,15 @@ struct Canvas2D {
         // Tempo changes are stored in units of seconds
         // Have to constantly convert world x coordinate into beats for hover snap, should be a relatively simple calculation
 
-        if (inNotes && click == 2 && !placing && (int)currentEvsAtCursor.size() > 0) {
+        // Scale mode: right-clicking a note makes it the scale's 1 (instead of a focus)
+        if (harmMode == HARM_SCALE && inNotes && rightPressed && closest) {
+          Ratio r = simplifyR(closest->ratio);
+          while (r.eval() >= 2.0f) r = multiplyR(r, {1, 2});
+          while (r.eval() < 1.0f)  r = multiplyR(r, {2, 1});
+          scaleRoot = r;
+        }
+
+        if (harmMode != HARM_SCALE && inNotes && click == 2 && !placing && (int)currentEvsAtCursor.size() > 0) {
             pushUndo();
             float dist = 999999999999.0f;
             b = currentBeat;
@@ -3918,28 +4628,56 @@ struct Canvas2D {
             }
         }
 
-        // Shift + left-drag in the notes draws a box; on release the notes in
-        // it are added to the selection
-        if (!box.active && clickPressed && hovered && inNotes && (SDL_GetModState() & KMOD_SHIFT) &&
+        // Shift + left-drag in the notes or the perc strip draws a box; on
+        // release the notes / blips in it are added to the selection
+        bool overPercLane = hoverRegion == Region::Perc && hoverPercTrack >= 0;
+        if (!box.active && clickPressed && hovered && (inNotes || overPercLane) && (SDL_GetModState() & KMOD_SHIFT) &&
             !placing && !dragging && !moveSel.active && clipEdit.mode == CLIP_NONE) {
           box = {true, unsnappedHoverW, unsnappedHoverW};
+          if (overPercLane) {
+            box.perc = true;
+            box.laneA = box.laneB = perc.laneAt(hover.y);
+          }
         }
+        if (box.active && box.perc && box.laneB >= (int)perc.lanes.size()) box = {};   // a perc track went
         if (box.active) {
-          if (hovered && inNotes) box.b = unsnappedHoverW;
+          if (hovered && !box.perc && inNotes) box.b = unsnappedHoverW;
+          if (hovered && box.perc) {
+            box.b = unsnappedHoverW;
+            if (perc.laneAt(hover.y) >= 0) box.laneB = perc.laneAt(hover.y);
+          }
+          // Screen rect: in the perc strip, whole lanes
+          Vec2 a = worldToScreen(topLeft, box.a), b = worldToScreen(topLeft, box.b);
+          float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x);
+          float y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
+          int k0 = std::min(box.laneA, box.laneB), k1 = std::max(box.laneA, box.laneB);
+          if (box.perc) {
+            y1 = std::min(perc.laneTop(k0), perc.top);
+            y0 = std::max(perc.laneTop(k1) - PERC_LANE_H, perc.bottom);
+          }
           if (click == 1) {
-            Vec2 a = worldToScreen(topLeft, box.a), b = worldToScreen(topLeft, box.b);
-            float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x);
-            float y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
             const float c[3] = {0.55f, 0.75f, 1.0f};
             addCanvasRect(renderer, topLeft, bottomRight, x0, y0, x1 - x0, 1, c[0], c[1], c[2]);
             addCanvasRect(renderer, topLeft, bottomRight, x0, y1, x1 - x0, 1, c[0], c[1], c[2]);
             addCanvasRect(renderer, topLeft, bottomRight, x0, y0, 1, y1 - y0, c[0], c[1], c[2]);
             addCanvasRect(renderer, topLeft, bottomRight, x1, y0, 1, y1 - y0, c[0], c[1], c[2]);
+          } else if (box.perc) {
+            // A blip is drawn from its x to 8 px right of it: any overlap
+            // counts, so Shift + click on a single blip selects it
+            for (Event* e = beatEvents.get_first(); e; e = next(e)) {
+              if (e->type != EV_PERC) continue;
+              auto lane = std::find(perc.lanes.begin(), perc.lanes.end(), e->profile);
+              if (lane == perc.lanes.end()) continue;
+              int k = (int)(lane - perc.lanes.begin());
+              float x = worldToScreen(topLeft, {e->time, 0.0f}).x;
+              if (k >= k0 && k <= k1 && x <= x1 && x + 8.0f >= x0) e->selected = true;
+            }
+            box = {};
           } else {
             selectInBox(box.a, box.b);
             box = {};
           }
-          click = 0;   // no note placing while boxing
+          click = 0;   // no note / blip placing while boxing
         }
 
         // A click finishes trimming / moving a clip (and does nothing else)
@@ -3950,8 +4688,11 @@ struct Canvas2D {
           swallowClick = true;
         }
 
-        // Input: left-click to place/finish
-        if (hovered && click == 1) {
+        // Input: left-click to place/finish. Only on the press: `click` stays 1
+        // while the button is held, and any frame drawn meanwhile (playback,
+        // mouse movement) would otherwise finish the note and start the next
+        // one from its end, over and over.
+        if (hovered && click == 1 && clickPressed) {
           // A note picked up with f / l is put back even if another kind of
           // track has been selected since.
           int noteTrack = heldProfile >= 0 ? heldProfile : noteTargetTrack();
@@ -3965,7 +4706,7 @@ struct Canvas2D {
                   Event* e1 = new Event(currently_dragged.x, EV_NOTE_START, hoverR);
                   Event* e2 = new Event(currently_dragged.y, EV_NOTE_END);
                   e1->profile = e2->profile = noteTrack;
-                  if (heldProfile >= 0) e1->gainDb = heldGainDb;
+                  if (heldProfile >= 0) { e1->gainDb = heldGainDb; e1->word = heldWord; }
                   heldProfile = -1;
                   if ((int)spareIDs.size() > 0) {
                     e1->id = spareIDs[(int)spareIDs.size() - 1];
@@ -4010,7 +4751,7 @@ struct Canvas2D {
                         e2 = new Event(snappedBeat, EV_NOTE_END);
                     }
                     e1->profile = e2->profile = noteTrack;
-                    if (heldProfile >= 0) e1->gainDb = heldGainDb;
+                    if (heldProfile >= 0) { e1->gainDb = heldGainDb; e1->word = heldWord; }
                     if ((int)spareIDs.size() > 0) {
                         e1->id = spareIDs[(int)spareIDs.size() - 1];
                         spareIDs.pop_back();
@@ -4060,6 +4801,19 @@ struct Canvas2D {
         drawSubPanels(renderer, perc, audio, nw.x1, nw.x2, topLeft);
         drawClips(renderer, audio, nw.x1, nw.x2, topLeft, spans, hoverClip, snappedBeat);
 
+        // Blips being moved: where they'd land
+        if (moveSel.active) {
+          for (Event* s : moveSel.starts) {
+            if (s->type != EV_PERC) continue;
+            auto lane = std::find(perc.lanes.begin(), perc.lanes.end(), s->profile);
+            if (lane == perc.lanes.end()) continue;
+            float cy = perc.laneTop((int)(lane - perc.lanes.begin())) - PERC_LANE_H / 2;
+            float x = worldToScreen(topLeft, {calc_time(s->beat + moveDelta), 0.0f}).x;
+            if (cy - 6 > perc.bottom && cy + 6 < perc.top && x >= nw.x1 && x + 8 <= nw.x2)
+              renderer.addPercBlip(x, cy, 12.0f, 9.0f, 0.9f, 0.9f, 0.9f);
+          }
+        }
+
         // Hover marker in the perc strip: where a click puts a blip
         if (hoverPercTrack >= 0 && !placing && !dragging) {
           int k = perc.laneAt(hover.y);
@@ -4069,10 +4823,37 @@ struct Canvas2D {
             renderer.addCircle(cx, cy, 4.0f, 0.8f, 0.2f, 0.2f);
         }
 
-        if (inverseHarmony)
+        if (snap_harmonics && harmMode == HARM_SCALE) {
+          char buf[160];
+          std::snprintf(buf, sizeof buf, "Scale: %s on %u/%u    -: %s  |  right-click a note: make it the 1  |  h: next mode",
+                        scaleMinor ? "minor" : "major", scaleRoot.num, scaleRoot.den, scaleMinor ? "major" : "minor");
+          laneLabels.push_back(buf);
+          renderer.addText(laneLabels.back().c_str(), topLeft.x + 3, topLeft.y - 16, 13.0f, glm::vec4(0.55f, 0.8f, 1.0f, 1.0f));
+        } else if (inverseHarmony) {
           renderer.addText("Inverse harmony (-)", topLeft.x + 3, topLeft.y - 16, 13.0f, glm::vec4(1.0f, 0.63f, 0.353f, 1.0f));
+        }
 
         if (gainEdit.active) drawGainBox(renderer, topLeft, bottomRight);
+        if (wordEdit.active) drawWordBox(renderer, topLeft, bottomRight);
+    }
+
+    // The word box, under its note (kept inside the notes area)
+    void drawWordBox(VulkanRenderer& renderer, Vec2 topLeft, Vec2 bottomRight) {
+        Event* note = wordEdit.target;
+        if (!note || !hasEvent(note)) { wordEdit = {}; return; }
+        const float h = 40.0f;
+        laneLabels.push_back(wordEdit.text + "_");
+        const std::string& typed = laneLabels.back();
+        const float w = std::max(450.0f, 8.0f * (float)typed.size() + 20.0f);
+        Vec2 p = worldToScreen(topLeft, {note->time, ratio_to_octave(note->ratio)});
+        float x = std::clamp(p.x, topLeft.x + 4, std::max(topLeft.x + 4, bottomRight.x - w - 4));
+        float y = std::clamp(p.y - h - 8, bottomRight.y + 4, std::max(bottomRight.y + 4, topLeft.y - h - 4));
+        renderer.addRect(x - 1, y - 1, w + 2, h + 2, 0.95f, 0.85f, 0.3f);   // border
+        renderer.addRect(x, y, w, h, 0.10f, 0.10f, 0.12f);
+        renderer.addText(typed.c_str(), x + 6, y + 5, 14.0f, glm::vec4(1.0f, 1.0f, 1.0f, 1.0f));
+        laneLabels.push_back(std::string("Word for this note:   Enter  |  Tab / Shift+Tab: next / previous note  |  Esc") +
+                             (showWords ? "" : "   (Show words is off)"));
+        renderer.addText(laneLabels.back().c_str(), x + 6, y + h - 15, 12.0f, glm::vec4(0.8f, 0.8f, 0.8f, 1.0f));
     }
 
     // The note gain box, next to the first of its notes (kept inside the notes area)
@@ -4283,6 +5064,8 @@ struct Canvas2D {
           if (cy - blipH / 2 < perc.bottom || cy + blipH / 2 > perc.top) continue;
           if (x < x1 || x + blipW > x2) continue;
           ui::Color c = trackColor(e->profile);
+          if (e->selected)   // yellow outline behind the blip, as for notes
+            renderer.addRect(x - 2, cy - blipH / 2 - 2, blipW + 4, blipH + 4, 1.0f, 1.0f, 0.26f);
           renderer.addPercBlip(x, cy, blipH, blipW, c.r, c.g, c.b);
         }
     }
@@ -4295,7 +5078,8 @@ bool load_song(const std::string& path,
                std::vector<Track>& tracks, uint32_t* nextID,
                std::vector<std::vector<Clip>>& clipsOut, float sampleRate,
                std::vector<std::vector<AutoLane>>& autoOut,
-               std::array<std::vector<AutoPoint>, GLOBAL_LANES>& globalOut, float& baseBpm)
+               std::array<std::vector<AutoPoint>, GLOBAL_LANES>& globalOut, float& baseBpm,
+               anim::Scene& sceneOut)
 {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return false;
@@ -4310,11 +5094,13 @@ bool load_song(const std::string& path,
 
     uint32_t eventCount;
     float v;
-    char expr[40];
+    std::string expr;
     int t, l, p;
     uint32_t id, numR, denR, numB, denB;
     uint32_t next_id = 0;
     std::vector<Event*> beatEvs;   // in file order, for the NGDB section
+    struct ClipEntry { std::string file; uint64_t startSample = 0; };
+    std::vector<std::vector<ClipEntry>> clipEntries;   // CLIP section, as saved
     // Time events are from before the tempo lane, when they only set the
     // drawing scale, not what played: skip them.
 
@@ -4329,22 +5115,16 @@ bool load_song(const std::string& path,
 
     // Read beat events
 
-    printf("ready to read beatEvents");
-    std::fflush(stdout);
-
     f.read(reinterpret_cast<char*>(&eventCount), sizeof(eventCount));
-    printf("beatEvents size: %d\n", eventCount);
     if (eventCount > 0)
       empty = false;
-    std::fflush(stdout);
 
     for (int i = 0; i < (int)eventCount; i++) {
-      printf("event %d\n", i);
-      std::fflush(stdout);
       f.read(reinterpret_cast<char*>(&v), sizeof(float));
       f.read(reinterpret_cast<char*>(&l), sizeof(int));
-      f.read(expr, l);
-      expr[l] = '\0';
+      if (!f || l < 0 || l > 4096) return false;   // damaged file
+      expr.resize(l);
+      f.read(expr.data(), l);
       f.read(reinterpret_cast<char*>(&t), sizeof(t));
       f.read(reinterpret_cast<char*>(&id), sizeof(uint32_t));
       f.read(reinterpret_cast<char*>(&numR), sizeof(uint32_t));
@@ -4352,14 +5132,12 @@ bool load_song(const std::string& path,
       f.read(reinterpret_cast<char*>(&numB), sizeof(uint32_t));
       f.read(reinterpret_cast<char*>(&denB), sizeof(uint32_t));
       f.read(reinterpret_cast<char*>(&p), sizeof(int));
-      printf("read: %f, %s, %d, %d, %d\n", v, expr, l, t, id);
       Event* toInsert;
       if (l != 0)
         toInsert = canvas->createEvExpr(v, expr, t);
       else
         toInsert = canvas->createEv(v, t);
       toInsert->id = id;
-      printf("id: %d, toInsert->id: %d\n", id, toInsert->id);
       if (toInsert->id > next_id) {
         next_id = toInsert->id;
       }
@@ -4370,15 +5148,11 @@ bool load_song(const std::string& path,
       toInsert->ratio = {numR, denR};
       toInsert->time = calc_time(v);
       toInsert->profile = p;
-      std::fflush(stdout);
       canvas->beatEvents.insert(toInsert);
       beatEvs.push_back(toInsert);
     }
     *nextID = next_id + 1;
     canvas->beatEvents.reparent_tree();
-
-    printf("read beatEvent\n");
-    std::fflush(stdout);
 
     uint32_t profileCount;
     f.read(reinterpret_cast<char*>(&profileCount), sizeof(profileCount));
@@ -4445,21 +5219,20 @@ bool load_song(const std::string& path,
             }
             hasTracks = true;
         } else if (std::strncmp(tag, "CLIP", 4) == 0) {
-            clipsOut.assign(MAX_TRACKS, {});
+            // Just the list here: the audio is read at the end, for the
+            // clips that are on the timeline
+            clipEntries.assign(loaded.size(), {});
             for (size_t i = 0; i < loaded.size(); i++) {
                 uint32_t count = 0;
                 if (!f.read(reinterpret_cast<char*>(&count), sizeof(count)) || count > 100000) return false;
-                for (uint32_t k = 0; k < count; k++) {
-                    Clip c;
+                clipEntries[i].resize(count);
+                for (ClipEntry& c : clipEntries[i]) {
                     uint32_t len = 0;
                     f.read(reinterpret_cast<char*>(&len), sizeof(len));
                     if (!f || len > 4096) return false;
                     c.file.assign(len, '\0');
                     f.read(c.file.data(), len);
                     f.read(reinterpret_cast<char*>(&c.startSample), sizeof(c.startSample));
-                    c.samples = loadClipAudio(c.file, sampleRate);   // missing file: silent clip
-                    c.computePeaks();
-                    clipsOut[i].push_back(std::move(c));
                 }
             }
         } else if (std::strncmp(tag, "VST3", 4) == 0) {
@@ -4513,7 +5286,7 @@ bool load_song(const std::string& path,
                 f.read(reinterpret_cast<char*>(&sel), sizeof(sel));
                 f.read(reinterpret_cast<char*>(&tr.autoParam), sizeof(tr.autoParam));
                 if (!getString(tr.autoName)) return false;
-                tr.autoPlugin = std::max<int32_t>(sel, AUTO_NONE);
+                tr.autoPlugin = sel == AUTO_TRACK_GAIN ? sel : std::max<int32_t>(sel, AUTO_NONE);
                 if (!f.read(reinterpret_cast<char*>(&lanes), sizeof(lanes)) || lanes > 100000) return false;
                 for (uint32_t k = 0; k < lanes; k++) {
                     AutoLane lane;
@@ -4523,7 +5296,7 @@ bool load_song(const std::string& path,
                     f.read(reinterpret_cast<char*>(&lane.param), sizeof(lane.param));
                     if (!getString(lane.name)) return false;
                     if (!f.read(reinterpret_cast<char*>(&n), sizeof(n)) || n > (16u << 20)) return false;
-                    lane.plugin = std::max(0, plugin);
+                    lane.plugin = plugin == AUTO_TRACK_GAIN ? plugin : std::max(0, plugin);
                     lane.points.resize(n);
                     for (AutoPoint& pt : lane.points) {
                         f.read(reinterpret_cast<char*>(&pt.beat), sizeof(float));
@@ -4550,6 +5323,44 @@ bool load_song(const std::string& path,
                 if (!f) return false;
                 if (k < GLOBAL_LANES) globalOut[k] = std::move(pts);
             }
+        } else if (std::strncmp(tag, "WORD", 4) == 0) {
+            uint32_t count = 0;
+            f.read(reinterpret_cast<char*>(&count), sizeof(count));
+            for (uint32_t k = 0; f && k < count; k++) {
+                uint32_t len = 0;
+                if (!f.read(reinterpret_cast<char*>(&len), sizeof(len)) || len > 4096) break;
+                std::string w(len, '\0');
+                if (!f.read(w.data(), len)) break;
+                if (k < beatEvs.size()) beatEvs[k]->word = std::move(w);
+            }
+        } else if (std::strncmp(tag, "VIEW", 4) == 0) {
+            uint32_t len = 0;
+            if (!f.read(reinterpret_cast<char*>(&len), sizeof(len)) || len > 4096) break;
+            std::string v(len, '\0');
+            if (!f.read(v.data(), len)) break;
+            // Fields in order; a shorter (older) section leaves the rest as they are
+            ViewState view = canvas->viewState();
+            size_t pos = 0;
+            auto get = [&](auto& x) {
+                if (pos + sizeof x > v.size()) return false;
+                std::memcpy(&x, v.data() + pos, sizeof x);
+                pos += sizeof x;
+                return true;
+            };
+            uint8_t flags = (view.scaleMinor ? 1 : 0) | (view.inverseHarmony ? 2 : 0);
+            get(view.x0) && get(view.y0) && get(view.sx) && get(view.sy) && get(view.harmMode) &&
+                get(view.scaleRoot.num) && get(view.scaleRoot.den) && get(flags);
+            view.scaleMinor = flags & 1;
+            view.inverseHarmony = flags & 2;
+            canvas->applyViewState(view);
+        } else if (std::strncmp(tag, "ANIM", 4) == 0) {
+            uint32_t len = 0;
+            if (!f.read(reinterpret_cast<char*>(&len), sizeof(len)) || len > (64u << 20)) break;
+            std::string a(len, '\0');
+            if (!f.read(a.data(), len)) break;
+            std::string err;
+            if (!anim::deserialize(a, sceneOut, &err))
+                fprintf(stderr, "%s: %s\n", path.c_str(), err.c_str());
         } else {
             break;
         }
@@ -4570,6 +5381,64 @@ bool load_song(const std::string& path,
     for (Event* e = canvas->beatEvents.get_first(); e; e = next(e)) {
         if (e->profile < 0 || e->profile >= (int)loaded.size()) e->profile = 0;
         if ((e->type == EV_PERC || e->type == EV_BEAT) && e->id == 0) e->id = (*nextID)++;
+    }
+
+    // Clips. The list keeps every take ever laid down (undo refers to them
+    // by index), but once loaded there's no history: only clips the timeline
+    // uses are kept, renumbered, and only their audio is read. (kiss.son had
+    // 887 clips, 800 MB of audio, of which 21 were on the timeline.)
+    clipsOut.assign(MAX_TRACKS, {});
+    {
+        std::vector<std::vector<int32_t>> newId(clipEntries.size());
+        for (size_t t = 0; t < clipEntries.size(); t++) newId[t].assign(clipEntries[t].size(), -1);
+        for (Event* e = canvas->beatEvents.get_first(); e; e = next(e)) {
+            if (e->type != EV_AUDIO_START && e->type != EV_AUDIO_END) continue;
+            const int t = e->profile;
+            if (t < 0 || t >= (int)clipEntries.size() || e->id >= clipEntries[t].size()) continue;   // dangling stays dangling
+            int32_t& n = newId[t][e->id];
+            if (n < 0) {
+                n = (int32_t)clipsOut[t].size();
+                Clip c;
+                c.file = clipEntries[t][e->id].file;
+                c.startSample = clipEntries[t][e->id].startSample;
+                clipsOut[t].push_back(std::move(c));
+            }
+            e->id = (uint32_t)n;
+        }
+    }
+    {
+        // Each file once (split clips share one), several at a time
+        std::vector<std::string> files;
+        std::map<std::string, size_t> fileIndex;
+        for (auto& list : clipsOut)
+            for (Clip& c : list)
+                if (fileIndex.emplace(c.file, files.size()).second) files.push_back(c.file);
+        std::vector<Clip> audio(files.size());   // samples + peaks per file
+        std::atomic<size_t> nextFile{0};
+        auto work = [&] {
+            for (size_t k; (k = nextFile.fetch_add(1)) < files.size();) {
+                audio[k].samples = loadClipAudio(files[k], sampleRate);   // missing file: silent clip
+                audio[k].computePeaks();
+            }
+        };
+        const size_t threads = std::min<size_t>(files.size(), std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+        std::vector<std::thread> pool;
+        for (size_t k = 1; k < threads; k++) pool.emplace_back(work);
+        work();
+        for (std::thread& th : pool) th.join();
+        std::vector<const Clip*> owner(files.size(), nullptr);   // the clip that took the file's audio
+        for (auto& list : clipsOut)
+            for (Clip& c : list) {
+                const size_t k = fileIndex[c.file];
+                if (!owner[k]) {
+                    c.samples = std::move(audio[k].samples);
+                    c.peaks = std::move(audio[k].peaks);
+                    owner[k] = &c;
+                } else {   // another clip of the same file
+                    c.samples = owner[k]->samples;
+                    c.peaks = owner[k]->peaks;
+                }
+            }
     }
 
     tracks = std::move(loaded);
@@ -4613,6 +5482,7 @@ static WaveformType nextWave(WaveformType w) {
 
 // Track panel geometry, in pixels
 constexpr float TRACK_PANEL_W  = 230.0f;
+constexpr float ANIM_PANEL_W   = 310.0f;   // the animation inspector, right of the stage
 constexpr float TRACK_ROW_H    = 46.0f;
 constexpr float TRACK_HEADER_H = 22.0f;
 constexpr float TRACK_FOOTER_H = 26.0f;
@@ -4676,6 +5546,56 @@ struct App {
     int          deleteArmed = -1;       // track whose delete button was clicked once
     int          deleteArmedBefore = -1; // deleteArmed as it was before the current click
 
+    // ---- Recordings on disk ----
+    // Takes in a recordings/ folder that this session recorded or the loaded
+    // project uses. Once no clip uses one any more it's deleted, unless
+    // undo / redo could bring such a clip back or the project file as last
+    // saved / loaded still uses it (that waits for the next save).
+    std::set<std::string> recordings;
+    std::set<std::string> savedRecordings;   // used by the project file on disk
+
+    static bool isRecordingFile(const std::string& f) {
+        return std::filesystem::path(f).parent_path().filename() == "recordings";
+    }
+
+    // Files the composition's clips play, and with `history` also those of
+    // the clips in the undo / redo snapshots
+    std::set<std::string> usedRecordings(bool history) {
+        std::set<std::string> used;
+        auto add = [&](int track, uint32_t id) {
+            if (track < 0 || track >= (int)g_clips.size() || id >= g_clips[track].size()) return;
+            used.insert(g_clips[track][id].file);
+        };
+        Canvas2D& c = gBeatOctCanvas;
+        for (Event* e = c.beatEvents.get_first(); e; e = next(e))
+            if (e->type == EV_AUDIO_START) add(e->profile, e->id);
+        if (history)
+            for (const auto* stack : {&c.undoStack, &c.redoStack})
+                for (const Canvas2D::Snapshot& snap : *stack)
+                    for (const Canvas2D::EventSnap& n : snap)
+                        if (n.type == EV_AUDIO_START) add(n.profile, n.id);
+        return used;
+    }
+
+    void pruneRecordings(bool history = true) {
+        if (recordings.empty()) return;
+        std::set<std::string> used = usedRecordings(history);
+        for (auto it = recordings.begin(); it != recordings.end();) {
+            if (used.count(*it) || savedRecordings.count(*it)) { ++it; continue; }
+            std::error_code ec;
+            if (std::filesystem::remove(*it, ec)) std::printf("Deleted unused recording %s\n", it->c_str());
+            it = recordings.erase(it);
+        }
+    }
+
+    // After saving or loading `path`: the files it uses are the protected ones
+    void recordingsSaved() {
+        savedRecordings.clear();
+        for (const std::string& f : usedRecordings(false))
+            if (isRecordingFile(f)) savedRecordings.insert(f);
+        recordings.insert(savedRecordings.begin(), savedRecordings.end());
+    }
+
     Profile     profile;                 // synth settings of the current track
     std::string freqText[3];             // percussion freq text boxes
     std::string pdPatchText;             // Pd patch name for the current track
@@ -4685,6 +5605,40 @@ struct App {
     // current track's plugins changed (never from inside a widget callback).
     ui::Widget*  chainList = nullptr;     // holds one widget per card
     bool         chainOpen = false;
+    // The animation stage replaces the note window while this is on
+    bool         animView = false;
+    anim::Scene  scene;
+    std::vector<anim::PixelVertex> animFrame;   // reused every frame
+    anim::Score animScore;                      // the notes, for ratio / vel / ... (rebuilt each frame)
+    std::unordered_map<uint64_t, std::pair<int, int>> animOpenNotes;   // (track, id) -> its Note, until it ends
+    std::string  animLabel;                     // the renderer keeps its char* until the frame is drawn
+
+    // The animation editor: the selected shape and the inspector's text boxes
+    enum AnimField { AF_NAME, AF_X, AF_Y, AF_ROTATION, AF_SCALE, AF_OPACITY,
+                     AF_START, AF_END, AF_COLOUR, AF_CENTRE, AF_TRACK, AF_COUNT };
+    struct AnimEdit {
+        int selected = -1;
+        bool mouseWasDown = false;
+        bool dragging = false;     // moving the selected shape with the mouse
+        glm::vec2 grab{0};         // the shape's position minus the mouse's, in stage units
+        std::string fields[AF_COUNT];
+        std::string status;        // the last problem, shown under the fields
+        int added = 0;             // numbers new shapes' names
+        // The keyframe strip under the stage
+        int keyProp = -1;          // the selected key: which property (see animProp)...
+        int keyIndex = -1;         // ...and which of its keys
+        std::string keyValueText;  // the selected key's value, in the inspector
+        bool rightWasDown = false;
+        bool keyDragging = false;  // moving the selected key along the strip
+        bool scrubbing = false;    // moving the playhead along the strip
+        bool panning = false;      // right-dragging the strip
+        float panFrom = 0;         // where the last pan step ended, in pixels
+        // A point shape's Points tab
+        int page = 0;              // 0: the Shape tab, 1: the Points tab
+        std::string pointsText;    // how many points
+        std::string pointFormula[2];                        // x(i), y(i)
+        std::string pointEach[anim::kMaxEachPoints][2];     // each point's x, y
+    } animEdit;
     int          chainFirst = 0;          // cards scrolled off the left
     std::vector<std::unique_ptr<ChainCard>> chainCards;
     uint64_t     chainArmed = 0;          // uid of the effect whose x was clicked once
@@ -4941,10 +5895,14 @@ struct App {
     // thread never sends a lane to the wrong effect.
     template <class To>
     void remapLanes(int t, To to) {
+        // Only effect lanes move; one whose effect is gone is dropped. Lanes
+        // that aren't on an effect (the instrument, the track's gain) stay.
+        constexpr int GONE = INT32_MIN;
         auto& lanes = g_automation[t];
-        for (AutoLane& l : lanes) if (l.plugin >= 1) l.plugin = to(l.plugin);
+        for (AutoLane& l : lanes)
+            if (l.plugin >= 1) { int k = to(l.plugin); l.plugin = k < 0 ? GONE : k; }
         lanes.erase(std::remove_if(lanes.begin(), lanes.end(),
-                                   [](const AutoLane& l) { return l.plugin < 0; }), lanes.end());
+                                   [](const AutoLane& l) { return l.plugin == GONE; }), lanes.end());
         Track& tr = g_tracks[t];
         if (tr.autoPlugin >= 1) {
             tr.autoPlugin = to(tr.autoPlugin);
@@ -5002,6 +5960,641 @@ struct App {
     void scrollChain(int cards) {
         int maxFirst = std::max(0, (int)chainCards.size() - chainFits());
         chainFirst = std::clamp(chainFirst + cards, 0, maxFirst);
+    }
+
+    // ---- Animation editor ----
+
+    anim::Shape* animSelected() {
+        int i = animEdit.selected;
+        return i >= 0 && i < (int)scene.shapes.size() ? &scene.shapes[i] : nullptr;
+    }
+
+    static std::string beatText(double b) {
+        if (!std::isfinite(b)) return "";
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", b);
+        return buf;
+    }
+
+    // Fills the inspector from the selected shape.
+    void animLoadFields() {
+        auto& f = animEdit.fields;
+        const anim::Shape* s = animSelected();
+        if (!s) { for (auto& x : f) x.clear(); return; }
+        f[AF_NAME] = s->name;
+        f[AF_X] = s->x.source();
+        f[AF_Y] = s->y.source();
+        f[AF_ROTATION] = s->rotation.source();
+        f[AF_SCALE] = s->scale.source();
+        f[AF_OPACITY] = s->opacity.source();
+        f[AF_START] = beatText(s->startBeat);
+        f[AF_END] = beatText(s->endBeat);
+        bool same = true;
+        for (const anim::ShapeVertex& v : s->outline) same &= v.colour == s->outline[0].colour;
+        f[AF_COLOUR] = s->isPointShape() ? anim::formatColour(s->fill)
+                     : s->outline.empty() ? "" : same ? anim::formatColour(s->outline[0].colour) : "mixed";
+        animEdit.pointsText = std::to_string(s->pointCount);
+        animEdit.pointFormula[0] = s->pointX.source();
+        animEdit.pointFormula[1] = s->pointY.source();
+        for (int k = 0; k < anim::kMaxEachPoints; k++)
+            for (int a = 0; a < 2; a++) {
+                const auto& list = a ? s->eachY : s->eachX;
+                animEdit.pointEach[k][a] = s->eachPoint && k < (int)list.size() ? list[k].source() : "";
+            }
+        f[AF_CENTRE] = s->centreColour ? anim::formatColour(*s->centreColour) : "";
+        f[AF_TRACK] = s->track > 0 ? std::to_string(s->track) : "";
+    }
+
+    void animSelect(int i) {
+        animEdit.selected = i;
+        if (!animPointShape()) animEdit.page = 0;
+        animEdit.dragging = false;
+        animEdit.status.clear();
+        animLoadFields();
+        animSelectKey(-1, -1);
+    }
+
+    // ---- Keyframes ----
+
+    // The properties that can have keys, in the strip's order
+    static constexpr int ANIM_PROPS = 5;
+    static const char* animPropName(int i) {
+        static const char* names[ANIM_PROPS] = {"x", "y", "rotation", "scale", "opacity"};
+        return names[i];
+    }
+    static anim::Property& animProp(anim::Shape& s, int i) {
+        switch (i) {
+            case 0:  return s.x;
+            case 1:  return s.y;
+            case 2:  return s.rotation;
+            case 3:  return s.scale;
+            default: return s.opacity;
+        }
+    }
+
+    static std::string trimmed(const std::string& t) {
+        size_t a = t.find_first_not_of(' '), b = t.find_last_not_of(' ');
+        return a == std::string::npos ? "" : t.substr(a, b - a + 1);
+    }
+    static double round3(double v) { return std::round(v * 1000.0) / 1000.0 + 0.0; }   // finer than a pixel
+
+    // Whether dragging (or typing a key value) can set this property: it is a
+    // plain number, or just `key`.
+    static bool settableByHand(const anim::Property& p) {
+        return p.isConstant() || trimmed(p.source()) == "key";
+    }
+    // Sets the property's value at `beat`: a number is replaced, and `key`
+    // gets a keyframe there (auto-key).
+    static void setByHand(anim::Property& p, double beat, double v) {
+        v = round3(v);
+        if (p.isConstant()) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%g", v);
+            p.set(buf);
+        } else {
+            p.setKey(beat, v);
+        }
+    }
+
+    const anim::Keyframe* animSelectedKey() {
+        anim::Shape* s = animSelected();
+        if (!s || animEdit.keyProp < 0 || animEdit.keyProp >= ANIM_PROPS) return nullptr;
+        const auto& keys = animProp(*s, animEdit.keyProp).keys();
+        return animEdit.keyIndex >= 0 && animEdit.keyIndex < (int)keys.size() ? &keys[animEdit.keyIndex] : nullptr;
+    }
+
+    void animSelectKey(int prop, int index) {
+        animEdit.keyProp = prop;
+        animEdit.keyIndex = index;
+        const anim::Keyframe* k = animSelectedKey();
+        char buf[32] = "";
+        if (k) std::snprintf(buf, sizeof buf, "%g", k->value);
+        animEdit.keyValueText = buf;
+    }
+
+    // The Key button: a keyframe at the playhead with the value shown now.
+    // A plain number turns into `key`, so it follows its keys from here on.
+    void animKeyProperty(int prop) {
+        anim::Shape* s = animSelected();
+        if (!s) return;
+        anim::Property& p = animProp(*s, prop);
+        const double beat = std::max(0.0f, calc_beat(playhead_time));
+        double v = p.usesKey() ? p.keyValue(beat) : p.value(animMoment(), beat - s->startBeat, s->track);
+        if (!std::isfinite(v)) v = 0;
+        const bool wasNumber = p.isConstant();
+        const int k = p.setKey(beat, round3(v));
+        if (wasNumber) p.set("key");
+        animLoadFields();
+        animSelectKey(prop, k);
+        animEdit.status = p.usesKey() ? ""
+            : std::string(animPropName(prop)) + " doesn't use its keys: put key in its expression";
+    }
+
+    void animCommitKeyValue() {
+        anim::Shape* s = animSelected();
+        if (!s || !animSelectedKey()) return;
+        Expr e;
+        if (!e.compile(animEdit.keyValueText, {})) { animEdit.status = "Key value: " + e.error(); return; }
+        animProp(*s, animEdit.keyProp).setKeyValue(animEdit.keyIndex, e.eval(nullptr));
+        animEdit.status.clear();
+        animSelectKey(animEdit.keyProp, animEdit.keyIndex);
+    }
+
+    void animCycleEase() {
+        anim::Shape* s = animSelected();
+        if (const anim::Keyframe* k = animSelectedKey())
+            animProp(*s, animEdit.keyProp).setKeyEase(animEdit.keyIndex, anim::nextEase(k->ease));
+    }
+
+    // Del: the selected key if there is one, otherwise the shape.
+    void animDelete() {
+        anim::Shape* s = animSelected();
+        const anim::Keyframe* k = animSelectedKey();
+        if (!s || !k) { animDeleteSelected(); return; }
+        anim::Property& p = animProp(*s, animEdit.keyProp);
+        const double last = k->value;
+        p.removeKey(animEdit.keyIndex);
+        // Just `key` with no keys left would jump to 0: keep the last value instead
+        if (p.keys().empty() && trimmed(p.source()) == "key") {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%g", last);
+            p.set(buf);
+            animLoadFields();
+        }
+        animSelectKey(-1, -1);
+    }
+
+    static void animSeek(double beat) {
+        playhead_time = loop_start_time = calc_time((float)std::max(0.0, beat));
+        seek_triggered = true;
+    }
+
+    // The score as expressions see it, at the playhead. Walks the events
+    // (a few thousand at most) into per-track note lists, reusing their memory.
+    anim::Moment animMoment() {
+        for (anim::TrackNotes& t : animScore.tracks) t.notes.clear();
+        animScore.tracks.resize(std::min((int)g_tracks.size(), anim::kScoreTracks));
+        animOpenNotes.clear();
+        const int nTracks = (int)animScore.tracks.size();
+        for (Event* e = gBeatOctCanvas.beatEvents.get_first(); e; e = next(e)) {
+            const int t = e->profile;
+            if (t < 0 || t >= nTracks) continue;
+            auto& notes = animScore.tracks[t].notes;
+            const uint64_t key = (uint64_t)(uint32_t)t << 32 | e->id;
+            if (e->type == EV_NOTE_START) {
+                // A note without a pitch (0/0) is silent and never drawn: leave it out,
+                // or it would hold ratio / vel while nothing is heard
+                if (e->ratio.num == 0 || e->ratio.den == 0) continue;
+                const double ratio = (double)e->ratio.num / e->ratio.den;
+                notes.push_back({e->beat, e->beat, ratio, gainDbToVelocity(e->gainDb)});
+                animOpenNotes[key] = {t, (int)notes.size() - 1};
+            } else if (e->type == EV_NOTE_END) {
+                auto it = animOpenNotes.find(key);
+                if (it == animOpenNotes.end()) continue;
+                notes[it->second.second].end = e->beat;
+                animOpenNotes.erase(it);
+            } else if (e->type == EV_PERC) {
+                notes.push_back({e->beat, e->beat, 1.0, gainDbToVelocity(e->gainDb)});
+            }
+        }
+        animScore.finish();
+        return anim::Moment(std::max(0.0f, calc_beat(playhead_time)), playhead_time, &animScore);
+    }
+
+    // Where the keyframe strip under the stage puts things, in y-up pixels.
+    // Rows are the keyable properties, under a header of beat numbers.
+    // Time runs along it exactly as in the note window: it uses the canvas's
+    // own view (x0: seconds at the left edge, sx: pixels per second), so
+    // scrolling or zooming either one moves both, and switching views keeps
+    // the same place in the song.
+    struct AnimStrip {
+        static constexpr float LABEL_W = 74, ROW_H = 16, HEADER_H = 18;
+        static constexpr float TOTAL_H = HEADER_H + ROW_H * ANIM_PROPS + 6;
+        anim::Box box;
+        float x0() const { return box.x + LABEL_W; }
+        float x1() const { return box.x + box.w - 10; }
+        float xOfTime(double t) const { return x0() + (float)(t - gBeatOctCanvas.x0) * gBeatOctCanvas.sx; }
+        double timeAt(float px) const { return gBeatOctCanvas.x0 + (px - x0()) / gBeatOctCanvas.sx; }
+        float xOf(double b) const { return xOfTime(calc_time((float)b)); }
+        double beatAt(float px) const { return calc_beat((float)std::max(0.0, timeAt(px))); }
+        bool visible(float x) const { return x >= x0() - 0.5f && x <= x1() + 0.5f; }
+        float rowTop(int r) const { return box.y + box.h - HEADER_H - r * ROW_H; }
+        int rowAt(float py) const {
+            for (int r = 0; r < ANIM_PROPS; r++)
+                if (py <= rowTop(r) && py > rowTop(r) - ROW_H) return r;
+            return -1;
+        }
+        bool contains(float px, float py) const {
+            return px >= box.x && px <= box.x + box.w && py >= box.y && py <= box.y + box.h;
+        }
+    };
+
+    // The animation view, in the note window's place: the stage, and the
+    // selected shape's keyframes under it. Handles the mouse there too.
+    void drawAnimView(VulkanRenderer& r, const CurrentBox& nw, Vec2 hover, int click,
+                      const std::vector<char>& pressedKeys, int dx, int dy) {
+        AnimEdit& ed = animEdit;
+        auto& labels = gBeatOctCanvas.laneLabels;   // keeps the strings the renderer points at
+        labels.clear();                             // (the canvas normally does this)
+
+        const anim::Box area{nw.x1, nw.y1, nw.x2 - nw.x1, nw.y2 - nw.y1};
+        AnimStrip strip;
+        strip.box = {area.x, area.y, area.w, AnimStrip::TOTAL_H};
+        const anim::Box stageArea{area.x, area.y + AnimStrip::TOTAL_H, area.w, area.h - AnimStrip::TOTAL_H};
+        const anim::Box stage = anim::fitStage(stageArea, scene.aspect);
+
+        // `click` is 1 / 2 while the left / right button is held (off the
+        // widgets); `hover` is y-up, and -1 off the note window.
+        const bool down = click == 1, rdown = click == 2;
+        const bool pressed = down && !ed.mouseWasDown, rpressed = rdown && !ed.rightWasDown;
+        ed.mouseWasDown = down;
+        ed.rightWasDown = rdown;
+        const bool shift = SDL_GetModState() & KMOD_SHIFT;
+        auto hasKey = [&pressedKeys](char c) {
+            return std::find(pressedKeys.begin(), pressedKeys.end(), c) != pressedKeys.end();
+        };
+        Canvas2D& canvas = gBeatOctCanvas;
+        // To the composition's divisions (or whole beats), as p does; Shift: exactly
+        auto snap = [shift, &canvas](double b) {
+            b = std::max(0.0, b);
+            return shift ? b : (double)canvas.snapToDivision((float)b);
+        };
+        const bool inStrip = strip.contains(hover.x, hover.y);
+        const bool onStage = hover.x >= stage.x && hover.x <= stage.x + stage.w &&
+                             hover.y >= stage.y && hover.y <= stage.y + stage.h;
+        anim::Shape* sel = animSelected();
+
+        double beat = calc_beat(playhead_time);
+
+        // ---- Strip: scroll (wheel, right-drag) and zoom (Ctrl + wheel), in time ----
+        if (inStrip && (dx != 0 || dy != 0)) {
+            if (hasKey('~')) {   // zoom about the cursor
+                const double tc = strip.timeAt(hover.x);
+                const float before = canvas.sx;
+                canvas.sx = std::clamp(canvas.sx * std::pow(1.15f, (float)(dx + dy) / 15.0f), 2.0f, 20000.0f);
+                canvas.x0 = (float)(tc - (tc - canvas.x0) * before / canvas.sx);
+            } else {
+                canvas.x0 -= 3.0f * (float)(dx + dy) / canvas.sx;   // about 45 px a notch
+            }
+        }
+        if (rdown && ed.panning && hover.x >= 0) {
+            canvas.x0 -= (hover.x - ed.panFrom) / canvas.sx;
+            ed.panFrom = hover.x;
+        }
+        if (!rdown) ed.panning = false;
+
+        // ---- Strip: s / x add / remove divisions, as over the notes ----
+        if (inStrip && (hasKey('s') || hasKey('x'))) {
+            const float at = canvas.snapToDivision((float)std::max(0.0, strip.beatAt(hover.x)));
+            if (hasKey('s')) {
+                // First press marks one end, second press splits the span into `Split size` divisions
+                if (canvas.split_start < 0.0f) {
+                    canvas.split_start = at;
+                } else {
+                    const int n = std::atoi(g_settings.split.c_str());
+                    if (n < 2) {
+                        ed.status = "Set Split size (top panel) to 2 or more to divide beats";
+                    } else {
+                        canvas.pushUndo();
+                        canvas.insertSplit(canvas.split_start, at, n);
+                    }
+                    canvas.split_start = -1.0f;
+                }
+            }
+            if (hasKey('x')) {
+                if (Event* e = findBeatEv(canvas.beatEvents.root, at)) {
+                    canvas.pushUndo();
+                    canvas.beatEvents.remove_event(e);
+                }
+            }
+        }
+
+        // ---- Strip: select / move / re-ease keys, or move the playhead ----
+        auto keyUnder = [&](int row, float px) {
+            if (!sel || row < 0) return -1;
+            const auto& keys = animProp(*sel, row).keys();
+            int best = -1;
+            float bestDist = 6;
+            for (int i = 0; i < (int)keys.size(); i++) {
+                float d = std::fabs(strip.xOf(keys[i].beat) - px);
+                if (d <= bestDist) { best = i; bestDist = d; }
+            }
+            return best;
+        };
+        if ((pressed || rpressed) && inStrip) {
+            const int row = strip.rowAt(hover.y);
+            const int k = keyUnder(row, hover.x);
+            if (k >= 0) {
+                animSelectKey(row, k);
+                if (rpressed) animCycleEase();
+                else {
+                    ed.keyDragging = true;
+                    animSeek(animProp(*sel, row).keys()[k].beat);   // the stage shows the key's pose
+                }
+            } else if (pressed) {
+                animSelectKey(-1, -1);
+                ed.scrubbing = true;
+                animSeek(snap(strip.beatAt(hover.x)));
+            } else {   // right-drag on empty strip: pan
+                ed.panning = true;
+                ed.panFrom = hover.x;
+            }
+        } else if (down && ed.keyDragging && hover.x >= 0 && sel && animSelectedKey()) {
+            const double b = snap(strip.beatAt(hover.x));
+            anim::Property& p = animProp(*sel, ed.keyProp);
+            if (std::fabs(p.keys()[ed.keyIndex].beat - b) >= anim::Property::kSameBeat &&
+                p.moveKey(ed.keyIndex, b))   // refused if another key is there
+                animSeek(b);
+        } else if (down && ed.scrubbing && hover.x >= 0) {
+            animSeek(snap(strip.beatAt(hover.x)));
+        }
+        if (!down) ed.keyDragging = ed.scrubbing = false;
+        beat = calc_beat(playhead_time);   // after any seeking
+
+        // Everything expressions read at this moment, the notes included
+        const anim::Moment now = animMoment();
+
+        // ---- Stage: select a shape, and drag it ----
+        if (pressed && onStage) {
+            animSelect(anim::hitTest(scene, stage, now, hover.x, hover.y));
+            sel = animSelected();
+            if (sel) {
+                if (settableByHand(sel->x) && settableByHand(sel->y)) {
+                    ed.dragging = true;
+                    const double age = beat - sel->startBeat;
+                    const glm::vec2 pos{sel->x.value(now, age, sel->track), sel->y.value(now, age, sel->track)};
+                    ed.grab = pos - anim::toStage(stage, hover.x, hover.y);
+                } else {
+                    ed.status = "x or y is an expression: to drag the shape, make them numbers or key";
+                }
+            }
+        } else if (down && ed.dragging && hover.x >= 0 && sel) {
+            const glm::vec2 p = anim::toStage(stage, hover.x, hover.y) + ed.grab;
+            setByHand(sel->x, std::max(0.0, beat), p.x);
+            setByHand(sel->y, std::max(0.0, beat), p.y);
+            ed.fields[AF_X] = sel->x.source();
+            ed.fields[AF_Y] = sel->y.source();
+            if (ed.keyProp == 0 || ed.keyProp == 1) animSelectKey(ed.keyProp, ed.keyIndex);   // its value changed
+        }
+        if (!down) ed.dragging = false;
+
+        // ---- The stage ----
+        animFrame.clear();
+        anim::buildFrame(scene, stage, now, animFrame);
+        if (sel) anim::buildOutline(*sel, stage, now, 2.0f, {1.0f, 1.0f, 0.26f, 1.0f}, animFrame);
+        for (const anim::PixelVertex& v : animFrame) r.addVertex(v.x, v.y, v.colour);
+        const glm::vec4 grey(0.7f, 0.7f, 0.7f, 1.0f);
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "beat %.2f   %.2f s", beat, (double)playhead_time);
+        animLabel = buf;
+        r.addText(animLabel.c_str(), stageArea.x + 8, stageArea.y + stageArea.h - 20, 13.0f, grey);
+        if (scene.shapes.empty())
+            r.addText("Add a shape with the buttons on the right", stage.x + stage.w / 2 - 150,
+                      stage.y + stage.h / 2, 15.0f, glm::vec4(0.6f, 0.6f, 0.6f, 1.0f));
+
+        // ---- The strip ----
+        const anim::Box& sb = strip.box;
+        // (The swapchain is sRGB: these linear values show about twice as bright)
+        r.addRect(sb.x, sb.y, sb.w, sb.h, 0.008f, 0.008f, 0.01f);
+        const float rowsTop = strip.rowTop(0), rowsBottom = strip.rowTop(ANIM_PROPS - 1) - AnimStrip::ROW_H;
+        const float rowsH = rowsTop - rowsBottom;
+        // A horizontal stretch, cut to the visible part of the strip
+        auto span = [&](float xa, float xb, float y, float h, float cr, float cg, float cb) {
+            xa = std::max(xa, strip.x0());
+            xb = std::min(xb, strip.x1());
+            if (xb > xa) r.addRect(xa, y, xb - xa, h, cr, cg, cb);
+        };
+        const double bA = strip.beatAt(strip.x0()), bB = strip.beatAt(strip.x1());
+        if (sel && sel->endBeat > bA && sel->startBeat < bB)   // where the shape is on stage
+            span(std::isfinite(sel->startBeat) ? strip.xOf(sel->startBeat) : strip.x0(),
+                 std::isfinite(sel->endBeat) ? strip.xOf(sel->endBeat) : strip.x1(),
+                 rowsBottom, rowsH, 0.025f, 0.025f, 0.04f);
+
+        // Beat lines, brighter on bars of 4. Zoomed out, only every 2nd / 4th / ...
+        // beat gets one, and numbers stay ~40 px apart.
+        const double pxPerBeat = (strip.x1() - strip.x0()) / std::max(1e-6, bB - bA);
+        int every = 1, lineEvery = 1;
+        while (every * pxPerBeat < 40 && every < (1 << 20)) every *= 2;
+        while (lineEvery * pxPerBeat < 6 && lineEvery < (1 << 20)) lineEvery *= 2;
+        for (long b = (long)std::ceil(bA); b <= (long)std::floor(bB); b++) {
+            if (b % lineEvery) continue;
+            const float x = strip.xOf((double)b);
+            const float c = b % 4 == 0 ? 0.12f : 0.05f;
+            r.addRect(x, rowsBottom, 1, rowsH, c, c, c);
+            if (b % every == 0) {
+                labels.push_back(std::to_string(b));
+                r.addText(labels.back().c_str(), x + 2, rowsTop + 3, 12.0f, grey);
+            }
+        }
+        // The composition's divisions (s in either view), in the notes' rhythm-line colour
+        if (pxPerBeat >= 12) {
+            Event* e = canvas.beatEvents.get_first();
+            if (e && e->type != EV_BEAT) e = next_type(e, EV_BEAT);
+            for (; e; e = next_type(e, EV_BEAT)) {
+                const float x = strip.xOfTime(e->time);
+                if (!strip.visible(x)) continue;
+                r.addRect(x, rowsBottom, 1, rowsH, 0.07f, 0.07f, 0.14f);
+                // The notes' rhythm line with its notches (which division it is), its
+                // top at the top of the header; clipped to the strip
+                canvas.drawRhythmLine(e, {x, rowsTop + 1}, {e->beatL, e->beatR}, r,
+                                      {strip.x0(), sb.y + sb.h}, {strip.x1(), sb.y});
+            }
+        }
+        // Where a click would land, and the first end of a split being made with s
+        if (inStrip && !ed.keyDragging) {
+            const float x = strip.xOf(snap(strip.beatAt(hover.x)));
+            if (strip.visible(x)) r.addRect(x, rowsBottom, 1, rowsH, 0.2f, 0.2f, 0.2f);
+        }
+        if (canvas.split_start >= 0.0f) {
+            const float x = strip.xOf(canvas.split_start);
+            if (strip.visible(x)) r.addRect(x, rowsBottom, 1, rowsH + 14, 0.6f, 0.45f, 0.1f);
+        }
+
+        for (int row = 0; row < ANIM_PROPS; row++) {
+            const float cy = strip.rowTop(row) - AnimStrip::ROW_H / 2;
+            const bool keyed = sel && animProp(*sel, row).usesKey();
+            const float lc = keyed ? 0.9f : 0.45f;
+            r.addText(animPropName(row), sb.x + 8, cy - 5, 12.0f, glm::vec4(lc, lc, lc, 1.0f));
+            if (!sel) continue;
+            const auto& keys = animProp(*sel, row).keys();
+            // Between keys, a line coloured by the ease: smooth blue, linear grey, hold orange
+            for (size_t i = 0; i + 1 < keys.size(); i++) {
+                const glm::vec3 c = keys[i].ease == anim::Ease::Smooth ? glm::vec3(0.35f, 0.55f, 1.0f)
+                                  : keys[i].ease == anim::Ease::Linear ? glm::vec3(0.6f, 0.6f, 0.6f)
+                                                                       : glm::vec3(1.0f, 0.6f, 0.2f);
+                span(strip.xOf(keys[i].beat), strip.xOf(keys[i + 1].beat), cy - 1, 2, c.r, c.g, c.b);
+            }
+            for (int i = 0; i < (int)keys.size(); i++) {
+                const float x = strip.xOf(keys[i].beat);
+                if (!strip.visible(x)) continue;
+                const bool chosen = row == ed.keyProp && i == ed.keyIndex;
+                const glm::vec3 c = chosen ? glm::vec3(1.0f, 1.0f, 0.26f) : glm::vec3(0.95f, 0.95f, 0.95f);
+                r.addTriangle(x - 5, cy, x, cy + 5, x + 5, cy, c.r, c.g, c.b);   // a diamond
+                r.addTriangle(x - 5, cy, x, cy - 5, x + 5, cy, c.r, c.g, c.b);
+            }
+        }
+        const float px = strip.xOf(beat);
+        if (strip.visible(px)) r.addRect(px, rowsBottom, 2, rowsH + 14, 0.9f, 0.1f, 0.1f);
+        if (!sel)
+            r.addText("Select a shape to see its keyframes", strip.x0() + 8, rowsBottom + 30, 13.0f, grey);
+    }
+
+    // A text box was committed: apply it to the selected shape.
+    void animCommitField(int field) {
+        anim::Shape* s = animSelected();
+        if (!s) return;
+        const std::string& text = animEdit.fields[field];
+        static const char* names[AF_COUNT] = {"Name", "x", "y", "Rotation", "Scale", "Opacity",
+                                              "Start beat", "End beat", "Colour", "Centre colour", "Track"};
+        std::string err;
+        switch (field) {
+            case AF_NAME: s->name = text; break;
+            case AF_X: case AF_Y: case AF_ROTATION: case AF_SCALE: case AF_OPACITY: {
+                anim::Property& p = field == AF_X ? s->x : field == AF_Y ? s->y : field == AF_ROTATION ? s->rotation
+                                  : field == AF_SCALE ? s->scale : s->opacity;
+                if (!p.set(text)) err = p.error();
+                break;
+            }
+            case AF_START: case AF_END: {
+                // A number, or anything constant ("4 * 8"); empty for no limit
+                double v = field == AF_START ? -INFINITY : INFINITY;
+                if (text.find_first_not_of(' ') != std::string::npos) {
+                    Expr e;
+                    if (!e.compile(text, {})) { err = e.error(); break; }
+                    v = e.eval(nullptr);
+                }
+                (field == AF_START ? s->startBeat : s->endBeat) = v;
+                break;
+            }
+            case AF_COLOUR: {
+                if (text == "mixed") break;   // the corners keep their own colours
+                glm::vec4 c;
+                if (!anim::parseColour(text, c)) { err = "use #rrggbb, #rrggbbaa or r g b a (0 to 1)"; break; }
+                if (s->isPointShape()) s->fill = c;
+                for (anim::ShapeVertex& v : s->outline) v.colour = c;
+                break;
+            }
+            case AF_TRACK: {
+                // A track number; empty (or 0) for none
+                char* end = nullptr;
+                const long t = text.find_first_not_of(' ') == std::string::npos ? 0 : std::strtol(text.c_str(), &end, 10);
+                if (end && (*end != '\0' || t < 0 || t > anim::kScoreTracks))
+                    err = "a track number, 1 to " + std::to_string(anim::kScoreTracks) + ", or empty for none";
+                else
+                    s->track = (int)t;
+                break;
+            }
+            case AF_CENTRE: {
+                glm::vec4 c;
+                if (text.find_first_not_of(' ') == std::string::npos) s->centreColour.reset();
+                else if (anim::parseColour(text, c)) s->centreColour = c;
+                else err = "use #rrggbb, #rrggbbaa or r g b a (0 to 1), or empty for the corners' average";
+                break;
+            }
+        }
+        animEdit.status = err.empty() ? "" : std::string(names[field]) + ": " + err;
+        if (err.empty()) {
+            animLoadFields();
+            // ratio, vel, ... without a number follow the shape's Track
+            bool own = false;
+            for (int i = 0; i < ANIM_PROPS; i++) own |= animProp(*s, i).usesOwnTrack();
+            if (own && s->track == 0)
+                animEdit.status = "ratio, vel, held, ... follow the shape's Track: set it, or name one (vel2)";
+        }   // shows the value as stored; a bad one stays to be fixed
+    }
+
+    // New shapes appear at the playhead, in the middle of the stage.
+    void animAddShape(int kind) {
+        static const char* kinds[] = {"triangle", "square", "hexagon", "circle", "points"};
+        static const glm::vec4 colours[] = {{0.95f, 0.35f, 0.35f, 1}, {0.35f, 0.75f, 0.95f, 1},
+                                            {0.95f, 0.8f, 0.3f, 1},  {0.6f, 0.9f, 0.5f, 1}};
+        const glm::vec4& c = colours[animEdit.added % 4];
+        std::string name = std::string(kinds[kind]) + " " + std::to_string(++animEdit.added);
+        // Points: a 10-pointed star to start from
+        anim::Shape s = kind == 4 ? anim::pointShape(name, 10, "0.4 * (1 - 0.5*(i % 2)) * cos(tau*i/n + pi/2)",
+                                                     "0.4 * (1 - 0.5*(i % 2)) * sin(tau*i/n + pi/2)", c)
+                      : kind == 1 ? anim::rectangle(name, 0.5f, 0.5f, c)
+                      : anim::regularPolygon(name, kind == 0 ? 3 : kind == 2 ? 6 : 48, 0.3f, c, c);
+        if (kind == 0) s.rotation = "pi / 2";   // point up
+        s.centreColour.reset();
+        s.startBeat = std::max(0.0f, calc_beat(playhead_time));
+        scene.shapes.push_back(std::move(s));
+        animSelect((int)scene.shapes.size() - 1);
+    }
+
+    // ---- A point shape's Points tab ----
+    anim::Shape* animPointShape() {
+        anim::Shape* s = animSelected();
+        return s && s->isPointShape() ? s : nullptr;
+    }
+
+    void animCommitPointCount() {
+        anim::Shape* s = animPointShape();
+        if (!s) return;
+        char* end = nullptr;
+        const long n = std::strtol(animEdit.pointsText.c_str(), &end, 10);
+        if (end == animEdit.pointsText.c_str() || *end != '\0' || n < 3 || n > anim::kMaxPoints) {
+            animEdit.status = "Points: a whole number, 3 to " + std::to_string(anim::kMaxPoints);
+            return;
+        }
+        const bool wasEach = s->eachPoint;
+        anim::setPointCount(*s, (int)n, animMoment());
+        animEdit.status = wasEach && !s->eachPoint
+            ? "Over " + std::to_string(anim::kMaxEachPoints) + " points: back to the formula" : "";
+        animLoadFields();
+    }
+
+    void animToggleEachPoint() {
+        anim::Shape* s = animPointShape();
+        if (!s) return;
+        if (!anim::setEachPoint(*s, !s->eachPoint, animMoment())) {
+            animEdit.status = "Each point its own x / y needs " + std::to_string(anim::kMaxEachPoints) +
+                              " points or fewer";
+            return;
+        }
+        animEdit.status = "";
+        animLoadFields();
+    }
+
+    // k: the point, or -1 for the formula; axis 0: x, 1: y
+    void animCommitPointExpr(int k, int axis) {
+        anim::Shape* s = animPointShape();
+        if (!s) return;
+        anim::Property* p = nullptr;
+        std::string text;
+        if (k < 0) {
+            p = axis ? &s->pointY : &s->pointX;
+            text = animEdit.pointFormula[axis];
+        } else {
+            auto& list = axis ? s->eachY : s->eachX;
+            if (!s->eachPoint || k >= (int)list.size()) return;
+            p = &list[k];
+            text = animEdit.pointEach[k][axis];
+        }
+        if (!p->set(text)) {
+            animEdit.status = (k < 0 ? std::string(axis ? "y(i)" : "x(i)")
+                                     : "Point " + std::to_string(k) + (axis ? " y" : " x")) + ": " + p->error();
+            return;
+        }
+        animEdit.status = p->usesOwnTrack() && s->track == 0
+            ? "ratio, vel, held, ... follow the shape's Track: set it, or name one (vel2)" : "";
+        animLoadFields();
+    }
+
+    void animToggleFillRule() {
+        if (anim::Shape* s = animPointShape())
+            s->fillRule = s->fillRule == anim::FillRule::NonZero ? anim::FillRule::EvenOdd : anim::FillRule::NonZero;
+    }
+
+    void animDeleteSelected() {   // the shape
+        if (!animSelected()) return;
+        scene.shapes.erase(scene.shapes.begin() + animEdit.selected);
+        animSelect(-1);
+    }
+
+    void animAddDemo() {
+        for (anim::Shape& s : anim::demoScene().shapes) scene.shapes.push_back(std::move(s));
+        animSelect(-1);
     }
 
     void toggleChain() {
@@ -5126,6 +6719,85 @@ struct App {
         if (!recordArmed) stopRecording();   // automation takes end in pollAutomation()
     }
 
+    // ---- Latency settings (File menu), kept in ~/.config/sonnote/audio.conf ----
+    // The buffer size is JACK's period; the record offset is added to the
+    // round trip JACK reports, for converter delay it doesn't know about
+    // (negative if recordings come out early).
+    std::string bufferText;          // frames, as typed
+    std::string recOffsetText = "0"; // ms, as typed
+    float       recOffsetMs = 0.0f;
+    uint32_t    bufferFrames = 0;    // requested; 0 = whatever JACK started with
+    size_t      takeLatency = 0;     // samples to shift the current take earlier by
+
+    static std::string audioConfPath() {
+        const char* xdg = std::getenv("XDG_CONFIG_HOME");
+        const char* home = std::getenv("HOME");
+        std::string dir = xdg && *xdg ? std::string(xdg) : home ? std::string(home) + "/.config" : ".";
+        return dir + "/sonnote/audio.conf";
+    }
+
+    // Reads the saved settings and applies the buffer size. Call once JACK runs.
+    void loadAudioSettings() {
+        std::ifstream f(audioConfPath());
+        std::string line;
+        uint32_t frames = 0;
+        while (std::getline(f, line)) {
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+            if (key == "buffer")    frames = (uint32_t)std::atoi(val.c_str());
+            if (key == "offset_ms") recOffsetMs = (float)std::atof(val.c_str());
+        }
+        if (frames && engine.setBufferSize(frames)) bufferFrames = frames;
+        bufferText = std::to_string(bufferFrames ? bufferFrames : engine.bufferSize());
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", recOffsetMs);
+        recOffsetText = buf;
+    }
+
+    void saveAudioSettings() {
+        std::string path = audioConfPath();
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        std::ofstream f(path);
+        if (bufferFrames) f << "buffer=" << bufferFrames << "\n";
+        f << "offset_ms=" << recOffsetMs << "\n";
+    }
+
+    // The buffer size box was committed. JACK needs a power of two.
+    void commitBufferSize() {
+        int frames = std::atoi(bufferText.c_str());
+        bool pow2 = frames >= 16 && frames <= 8192 && (frames & (frames - 1)) == 0;
+        if (!pow2) {
+            engine.pd.status = "Buffer size must be a power of two (16 to 8192), e.g. 128 or 256";
+        } else if (!engine.setBufferSize((uint32_t)frames)) {
+            engine.pd.status = "JACK refused a buffer of " + std::to_string(frames) + " frames";
+        } else {
+            engine.pd.status = "Buffer set to " + std::to_string(frames) + " frames";
+            bufferFrames = (uint32_t)frames;
+            saveAudioSettings();
+        }
+        bufferText = std::to_string(bufferFrames ? bufferFrames : engine.bufferSize());
+    }
+
+    void commitRecOffset() {
+        recOffsetMs = (float)std::atof(recOffsetText.c_str());
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", recOffsetMs);
+        recOffsetText = buf;
+        saveAudioSettings();
+    }
+
+    // e.g. "128 frames = 2.7 ms, round trip 8.0 ms"
+    std::string latencyInfo() const {
+        double sr = engine.sampleRate > 0 ? engine.sampleRate : 48000.0;
+        uint32_t buf = engine.bufferSize();
+        char out[96];
+        std::snprintf(out, sizeof out, "%u frames = %.1f ms, round trip %.1f ms",
+                      buf, buf * 1000.0 / sr, engine.roundTripLatency() * 1000.0 / sr);
+        return out;
+    }
+
     // Called as playback starts.
     void startRecordingIfArmed() {
         takeTracks.clear();
@@ -5133,6 +6805,11 @@ struct App {
         for (int i = 0; i < (int)g_tracks.size(); i++)
             if (g_tracks[i].type == TrackType::Audio && g_tracks[i].armed) takeTracks.push_back(i);
         if (takeTracks.empty()) return;
+        // What the player hears at the start is late by the output latency,
+        // and what they play arrives late by the input latency, so the take
+        // is shifted earlier by both (plus the user's offset).
+        double lat = engine.roundTripLatency() + recOffsetMs * engine.sampleRate / 1000.0;
+        takeLatency = lat > 0 ? (size_t)std::llround(lat) : 0;
         take.clear();
         engine.drainRecording(take);   // anything left over from before
         take.clear();
@@ -5140,6 +6817,18 @@ struct App {
         recording = true;
         gBeatOctCanvas.recording = true;
         gBeatOctCanvas.recordStartTime = playhead_time;
+    }
+
+    std::string lastTakeFile;   // the last clip the last take made ("" if none)
+
+    // The pass being recorded, from its first beat: its samples (valid until
+    // the next pollRecording()), how many, and which pass (0 = the first).
+    // Only while engine.recordingActive().
+    std::tuple<const float*, size_t, int> livePass() const {
+        std::vector<uint64_t> ends = engine.recordPassEnds();
+        size_t from = (ends.empty() ? 0 : (size_t)ends.back()) + takeLatency;
+        if (from >= take.size()) return {nullptr, 0, (int)ends.size()};
+        return {take.data() + from, take.size() - from, (int)ends.size()};
     }
 
     // Called as playback stops.
@@ -5174,12 +6863,14 @@ struct App {
         ends.push_back(take.size());
         float startBeat = (float)engine.recordStartBeat();   // every pass starts here
 
-        // A pass is worth keeping unless a later pass covers all of it
+        // A pass is worth keeping unless a later pass covers all of it.
+        // Every boundary moves takeLatency later in the take: the audio for
+        // a pass's first beat came in that long after the beat was played.
         struct Pass { size_t from, to; };
         std::vector<Pass> passes;
-        size_t from = 0;
+        size_t from = std::min(takeLatency, take.size());
         for (uint64_t e : ends) {
-            size_t to = std::min<size_t>(e, take.size());
+            size_t to = std::min<size_t>(e + takeLatency, take.size());
             if (to > from) passes.push_back({from, to});
             from = to;
         }
@@ -5200,12 +6891,14 @@ struct App {
                 clip.samples.assign(take.begin() + p.from, take.begin() + p.to);
                 clip.file = nextTakeFile(g_tracks[t].name);
                 writeMonoWav(clip.file, clip.samples);
+                recordings.insert(clip.file);
                 clip.computePeaks();
                 float endBeat = gBeatOctCanvas.beatAfterSamples(startBeat, (double)clip.samples.size());
                 saved = clip.file;
                 layDownClip(t, std::move(clip), startBeat, endBeat);
             }
         }
+        lastTakeFile = saved;
         if (!saved.empty())
             engine.pd.status = "Recorded " + saved + " (" + std::to_string(take.size() / (int)engine.sampleRate) + " s)";
         take.clear();
@@ -5327,24 +7020,61 @@ struct App {
     }
 
     void recordAutoPoint(int t, int k, vst3::Plugin& p, const vst3::ParamEdit& e, float beat) {
-        auto now = std::chrono::steady_clock::now();
         std::string name;
         if (!findAutoLane(t, k, e.id)) name = p.name() + ": " + p.paramName(e.id);
-        AutoLane* lane = ensureAutoLane(t, k, e.id, name);
+        recordLanePoint(t, k, e.id, name, (float)e.value, beat);
+    }
+
+    // Writes value into lane (t, plugin, param) at beat as part of a take
+    void recordLanePoint(int t, int plugin, uint32_t param, const std::string& name, float value, float beat) {
+        auto now = std::chrono::steady_clock::now();
+        AutoLane* lane = ensureAutoLane(t, plugin, param, name);
         if (!lane) return;
         auto tk = std::find_if(autoTakes.begin(), autoTakes.end(), [&](const AutoTake& a) {
-            return a.track == t && a.plugin == k && a.param == e.id;
+            return a.track == t && a.plugin == plugin && a.param == param;
         });
         std::lock_guard<std::mutex> lock(g_automationMutex);
         if (tk == autoTakes.end()) {
             lane->held = true;
-            autoTakes.push_back({t, k, e.id, beat, beat, now});
+            autoTakes.push_back({t, plugin, param, beat, beat, now});
         } else {
             eraseAutoPoints(lane->points, tk->last, beat);   // what was there gets replaced
             tk->last = beat;
             tk->lastEdit = now;
         }
-        putAutoPoint(lane->points, beat, (float)e.value);
+        putAutoPoint(lane->points, beat, value);
+    }
+
+    // The track's fader was moved: it's the gain from now on, and while
+    // playing with Rec on the move is written into the gain lane
+    void faderMoved(int t) {
+        if (t < 0 || t >= (int)g_tracks.size()) return;
+        Track& tr = g_tracks[t];
+        tr.gainDb = tr.faderDb;
+        applyTrackGains();
+        if (playing && recordArmed)
+            recordLanePoint(t, AUTO_TRACK_GAIN, 0, "Gain", valueFromTrackDb(tr.gainDb), (float)engine.playheadBeat());
+    }
+
+    // Every pass: each fader shows the track's gain lane at the playhead
+    // while it has points (and isn't being recorded), otherwise the fader's
+    // own value. A fader being dragged is left alone.
+    void syncFaders() {
+        float beat = (float)engine.playheadBeat();
+        std::lock_guard<std::mutex> lock(g_automationMutex);
+        for (int t = 0; t < (int)g_tracks.size(); t++) {
+            Track& tr = g_tracks[t];
+            if (ui.dragging && ui.dragging->target == &tr.faderDb) continue;
+            AutoLane* lane = trackGainLane(t);
+            tr.faderDb = lane ? trackDbFromValue(lane->valueAt(beat)) : tr.gainDb;
+        }
+    }
+
+    // The track's gain lane if it's in charge of the gain (has points and
+    // isn't being recorded), else nullptr
+    static AutoLane* trackGainLane(int t) {
+        AutoLane* lane = findAutoLane(t, AUTO_TRACK_GAIN, 0);
+        return lane && !lane->points.empty() && !lane->held ? lane : nullptr;
     }
 
     // Call every main-loop pass: collects the edits made in plugin windows
@@ -5504,7 +7234,22 @@ struct App {
 
     bool saveProject(const std::string& path) {
         collectPluginStates();
-        bool ok = save_song(path, gBeatOctCanvas.beatEvents, g_tracks, g_clips, g_automation);
+        // A clip whose take was deleted as unused but has come back (undo
+        // after a track move, say) still has its audio: write it out again
+        for (Event* e = gBeatOctCanvas.beatEvents.get_first(); e; e = next(e)) {
+            const Clip* c = e->type == EV_AUDIO_START ? Canvas2D::clipOf(e) : nullptr;
+            std::error_code ec;
+            if (c && !c->samples.empty() && isRecordingFile(c->file) && !std::filesystem::exists(c->file, ec)) {
+                writeMonoWav(c->file, c->samples);
+                recordings.insert(c->file);
+            }
+        }
+        bool ok = save_song(path, gBeatOctCanvas.beatEvents, g_tracks, g_clips, g_automation,
+                            gBeatOctCanvas.viewState(), scene);
+        if (ok) {
+            recordingsSaved();
+            pruneRecordings();   // ones only the old file still used
+        }
         for (Track& t : g_tracks) {   // only needed in the file
             t.instrumentState.clear();
             t.effectStates.clear();
@@ -5526,11 +7271,16 @@ struct App {
         gBeatOctCanvas.clipEdit = {};
         gBeatOctCanvas.picker = {};
         gBeatOctCanvas.autoEdit = {};
+        // The project being left: its history goes, so whatever only that
+        // used is unused now
+        pruneRecordings(false);
         gBeatOctCanvas.forgetNotes();
         gBeatOctCanvas.clearHistory();
         autoTakes.clear();   // their lanes are about to go
+        scene = anim::Scene();   // files from before animation have none
+        animSelect(-1);
         load_song(path, &gBeatOctCanvas, g_tracks, &gBeatOctCanvas.nextID, clips, engine.sampleRate,
-                  automation, globalLanes, g_baseBpm);
+                  automation, globalLanes, g_baseBpm, scene);
         engine.setFrequency(ref);   // the file may have its own reference frequency
         {
             std::lock_guard<std::mutex> lock(g_clipsMutex);
@@ -5548,12 +7298,12 @@ struct App {
         for (Track& t : g_tracks)
             if (t.type == TrackType::Perc && t.pdPatch.empty() && t.vstInstrument.empty())
                 t.pdPatch = freePercPatchName(g_tracks);
-        gBeatOctCanvas.beatEvents.inorder();
-        gBeatOctCanvas.beatEvents.find_loop();
         syncEngine();
         tracksChanged = true;
         trackScroll = 0.0f;
         selectTrack(std::min(g_currentTrack, (int)g_tracks.size() - 1));   // refresh the panel
+        recordings.clear();   // the old project's are its own business now
+        recordingsSaved();
         return true;
     }
 };
@@ -5682,10 +7432,14 @@ static void rebuildTrackRows(App& app) {
             return app.deleteArmed == i ? Color{0.85f, 0.15f, 0.15f} : Color{0.30f, 0.30f, 0.33f};
         };
 
-        Widget* gain = row->add(slider({10, 23, rowW - 16, 15}, "Gain", &g_tracks[i].gainDb,
+        Widget* gain = row->add(slider({10, 23, rowW - 16, 15}, "Gain", &g_tracks[i].faderDb,
                                        PdHost::MIN_DB, 12.0f, 1.0f,
-                                       [&app](Widget&) { app.applyTrackGains(); }));
-        gain->labelFn = [i] { return gainLabel(g_tracks[i].gainDb); };
+                                       [&app, i](Widget&) { app.faderMoved(i); }));
+        gain->labelFn = [i] {
+            std::string label = gainLabel(g_tracks[i].faderDb);
+            if (App::trackGainLane(i)) label.insert(4, " (auto)");   // "Gain (auto): ..."
+            return label;
+        };
 
         // In automation mode the current track's gain slider becomes the
         // button that picks which lane to show
@@ -5902,6 +7656,229 @@ static void refreshChain(App& app) {
     }
 }
 
+// The animation editor's panel, right of the stage. Layout coordinates are
+// relative to the panel's top-left; text boxes have their label above them.
+template <class Below>
+static void buildAnimInspector(App& app, ui::Widget* content, Below below) {
+    using namespace ui;
+    Widget* insp = content->add(panelFn([below](const Rect& p) {
+        Rect r = below(p);
+        return Rect{r.x + r.w - ANIM_PANEL_W, r.y, ANIM_PANEL_W, r.h};
+    }, {0.08f, 0.08f, 0.09f}));
+    insp->visibleFn = [&app] { return app.animView; };
+
+    auto label = [&](Rect r, std::function<std::string()> fn, Color c = {0.8f, 0.8f, 0.8f}) {
+        Widget* w = insp->add(button(r, "", {}));
+        w->fill = false;
+        w->textColor = c;
+        w->labelFn = std::move(fn);
+        return w;
+    };
+    auto btn = [&](Rect r, const char* text, std::function<void(Widget&)> fn) {
+        Widget* w = insp->add(button(r, text, std::move(fn), {0.20f, 0.20f, 0.22f}));
+        w->textColor = {1, 1, 1};
+        return w;
+    };
+
+    label({8, 4, 290, 16}, [] { return std::string("Add at the playhead:"); });
+    const char* kinds[] = {"Tri", "Square", "Hex", "Circle", "Points"};
+    for (int k = 0; k < 5; k++)
+        btn({8.0f + k * 59, 24, 55, 18}, kinds[k], [&app, k](Widget&) { app.animAddShape(k); });
+    btn({8, 46, 144, 18}, "Add demo shapes", [&app](Widget&) { app.animAddDemo(); });
+    Widget* del = btn({156, 46, 144, 18}, "Delete shape", [&app](Widget&) { app.animDeleteSelected(); });
+    del->visibleFn = [&app] { return app.animSelected() != nullptr; };
+
+    label({8, 74, 290, 16}, [&app] {
+        const anim::Shape* s = app.animSelected();
+        if (!s) return std::string(app.scene.shapes.empty() ? "" : "Click a shape to edit it");
+        const double beat = calc_beat(playhead_time);
+        return std::string("Selected") + (anim::isVisible(*s, beat) ? "" : " (off stage now)") + ":";
+    });
+
+    // A point shape has two tabs: the shape as a whole, and its points
+    auto pointTabs = [&app] { return app.animPointShape() != nullptr; };
+    for (int page = 0; page < 2; page++) {
+        Widget* tab = btn({150.0f + page * 76, 74, 72, 18}, page ? "Points" : "Shape",
+                          [&app, page](Widget&) { app.animEdit.page = page; });
+        tab->visibleFn = pointTabs;
+        tab->colorFn = [&app, page] {
+            return app.animEdit.page == page ? Color{0.30f, 0.38f, 0.55f} : Color{0.20f, 0.20f, 0.22f};
+        };
+    }
+    const size_t shapePageFrom = insp->children.size();
+
+    const struct { int field; const char* label; } fields[] = {
+        {App::AF_NAME, "Name"},
+        {App::AF_TRACK, "Track"},
+        {App::AF_X, "x  (stage: -1.78 to 1.78)"},
+        {App::AF_Y, "y  (stage: -1 to 1, up)"},
+        {App::AF_ROTATION, "Rotation (radians)"},
+        {App::AF_SCALE, "Scale"},
+        {App::AF_OPACITY, "Opacity (0 to 1)"},
+        {App::AF_START, "Start beat (empty: always)"},
+        {App::AF_END, "End beat (empty: never)"},
+        {App::AF_COLOUR, "Colour (#rrggbbaa)"},
+        {App::AF_CENTRE, "Centre colour (empty: corners' average)"},
+    };
+    // Track sits beside Name; the rest get a row each
+    for (int i = 0, row = 0; i < App::AF_COUNT; i++) {
+        const int f = fields[i].field;
+        const bool keyable = f >= App::AF_X && f <= App::AF_OPACITY;
+        const bool beside = f == App::AF_TRACK, narrow = f == App::AF_NAME;
+        if (!beside && i > 0) row++;
+        const float y = 114.0f + row * 40;
+        const Rect r = beside ? Rect{230, y, 70, 18} : Rect{8, y, keyable ? 246.0f : narrow ? 214.0f : 292.0f, 18};
+        Widget* box = insp->add(textBox(r, fields[i].label, &app.animEdit.fields[f]));
+        box->maxLen = 300;
+        box->textColor = {1, 1, 1};
+        box->onCommit = [&app, f](Widget&) { app.animCommitField(f); };
+        box->visibleFn = [&app, f] {   // point shapes are one colour: no centre colour
+            const anim::Shape* s = app.animSelected();
+            return s && !(f == App::AF_CENTRE && s->isPointShape());
+        };
+        if (!keyable) continue;
+        // A keyframe at the playhead; lit while there is one there
+        const int prop = f - App::AF_X;
+        Widget* key = btn({258, y, 42, 18}, "Key", [&app, prop](Widget&) { app.animKeyProperty(prop); });
+        key->visibleFn = [&app] { return app.animSelected() != nullptr; };
+        key->colorFn = [&app, prop] {
+            anim::Shape* s = app.animSelected();
+            const bool here = s && App::animProp(*s, prop).findKey(calc_beat(playhead_time)) >= 0;
+            return here ? Color{0.55f, 0.45f, 0.1f} : Color{0.20f, 0.20f, 0.22f};
+        };
+    }
+
+    const size_t shapePageTo = insp->children.size();
+
+    // The last problem, word-wrapped onto two lines (about 40 characters fit)
+    const float below0 = 114.0f + (App::AF_COUNT - 1) * 40;   // Track shares Name's row
+    for (int line = 0; line < 2; line++) {
+        label({8, below0 + line * 18, 290, 16}, [&app, line] {
+            const std::string& t = app.animEdit.status;
+            size_t cut = t.size();
+            if (t.size() > 40) {
+                cut = t.rfind(' ', 40);
+                if (cut == std::string::npos || cut == 0) cut = 40;
+            }
+            if (line == 0) return t.substr(0, cut);
+            std::string rest = cut < t.size() ? t.substr(cut + (t[cut] == ' ')) : "";
+            return rest.size() > 40 ? rest.substr(0, 37) + "..." : rest;
+        }, {1.0f, 0.55f, 0.3f});
+    }
+
+    const size_t shapePage2From = insp->children.size();
+
+    // The selected keyframe (picked on the strip under the stage)
+    auto keySelected = [&app] { return app.animSelectedKey() != nullptr; };
+    label({8, below0 + 44, 290, 16}, [&app] {
+        const anim::Keyframe* k = app.animSelectedKey();
+        if (!k) return std::string();
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "Key: %s at beat %g", App::animPropName(app.animEdit.keyProp), k->beat);
+        return std::string(buf);
+    })->visibleFn = keySelected;
+    Widget* kv = insp->add(textBox({8, below0 + 84, 160, 18}, "Value", &app.animEdit.keyValueText));
+    kv->textColor = {1, 1, 1};
+    kv->maxLen = 60;
+    kv->onCommit = [&app](Widget&) { app.animCommitKeyValue(); };
+    kv->visibleFn = keySelected;
+    Widget* ease = btn({176, 84 + below0, 124, 18}, "", [&app](Widget&) { app.animCycleEase(); });
+    ease->labelFn = [&app] {
+        const anim::Keyframe* k = app.animSelectedKey();
+        return std::string("Ease: ") + (k ? anim::easeName(k->ease) : "");
+    };
+    ease->visibleFn = keySelected;
+    label({8, below0 + 106, 290, 16}, [] { return std::string("Del removes the key."); })->visibleFn = keySelected;
+
+    // Help, while no key is selected
+    const char* help[] = {
+        "Expressions can use beat, t (seconds),",
+        "age (since the shape started) and key.",
+        "Key: a keyframe at the playhead.",
+        "Strip: click seeks (Shift: exact), drag",
+        "keys, right-click a key: ease. s / x:",
+        "add / remove divisions. Wheel scrolls,",
+        "Ctrl+wheel zooms, right-drag pans.",
+        "Notes on the shape's Track: ratio, vel,",
+        "held (0/1), since (began), rel (ended),",
+        "count. vel2: track 2's top note; vel2;2:",
+        "the next down (vel;2: the shape's Track).",
+    };
+    for (int i = 0; i < 11; i++) {
+        const char* line = help[i];
+        label({8, below0 + 44 + i * 18.0f, 290, 16}, [line] { return std::string(line); })->visibleFn =
+            [&app] { return app.animSelectedKey() == nullptr; };
+    }
+
+    // Everything above belongs to the Shape tab (the problem line shows on both)
+    auto onShapeTab = [&app](Widget* w) {
+        auto was = w->visibleFn;
+        w->visibleFn = [&app, was] { return app.animEdit.page == 0 && (!was || was()); };
+    };
+    for (size_t i = shapePageFrom; i < shapePageTo; i++) onShapeTab(insp->children[i].get());
+    for (size_t i = shapePage2From; i < insp->children.size(); i++) onShapeTab(insp->children[i].get());
+
+    // ---- The Points tab ----
+    auto onPointsTab = [&app] { return app.animEdit.page == 1 && app.animPointShape() != nullptr; };
+    auto box = [&](Rect r, const char* text, std::string* value, std::function<void()> commit) {
+        Widget* w = insp->add(textBox(r, text, value));
+        w->maxLen = 300;
+        w->textColor = {1, 1, 1};
+        w->onCommit = [commit](Widget&) { commit(); };
+        return w;
+    };
+    box({8, 114, 110, 18}, "Points (3 to 2000)", &app.animEdit.pointsText,
+        [&app] { app.animCommitPointCount(); })->visibleFn = onPointsTab;
+    Widget* mode = btn({126, 114, 174, 18}, "", [&app](Widget&) { app.animToggleEachPoint(); });
+    mode->labelFn = [&app] {
+        const anim::Shape* s = app.animPointShape();
+        return std::string(s && s->eachPoint ? "Each point its own" : "One formula in i");
+    };
+    mode->visibleFn = onPointsTab;
+    Widget* rule = btn({8, 140, 292, 18}, "", [&app](Widget&) { app.animToggleFillRule(); });
+    rule->labelFn = [&app] {
+        const anim::Shape* s = app.animPointShape();
+        return std::string(s && s->fillRule == anim::FillRule::EvenOdd ? "Fill: even-odd (overlaps cut out)"
+                                                                       : "Fill: nonzero (overlaps filled)");
+    };
+    rule->visibleFn = onPointsTab;
+
+    // One formula
+    auto formula = [&app, onPointsTab] {
+        const anim::Shape* s = app.animPointShape();
+        return onPointsTab() && !s->eachPoint;
+    };
+    for (int a = 0; a < 2; a++)
+        box({8, 194.0f + a * 40, 292, 18}, a ? "y(i)" : "x(i)  (i: 0 to n-1, n: points)", &app.animEdit.pointFormula[a],
+            [&app, a] { app.animCommitPointExpr(-1, a); })->visibleFn = formula;
+
+    // Each point its own
+    label({8, 172, 290, 16}, [] { return std::string("       x                                y"); })->visibleFn =
+        [&app, onPointsTab] { return onPointsTab() && app.animPointShape()->eachPoint; };
+    for (int k = 0; k < anim::kMaxEachPoints; k++) {
+        auto shown = [&app, onPointsTab, k] {
+            const anim::Shape* s = app.animPointShape();
+            return onPointsTab() && s->eachPoint && k < s->pointCount;
+        };
+        const float y = 194.0f + k * 22;
+        label({4, y, 20, 18}, [k] { return std::to_string(k); })->visibleFn = shown;
+        for (int a = 0; a < 2; a++)
+            box({26.0f + a * 138, y, 134, 18}, "", &app.animEdit.pointEach[k][a],
+                [&app, k, a] { app.animCommitPointExpr(k, a); })->visibleFn = shown;
+    }
+
+    const char* pointsHelp[] = {
+        "Point k: the formula with i = k and n =",
+        "the number of points, or its own x, y (10",
+        "points or fewer). Also beat, ratio, vel...",
+        "The Shape tab's x, y... move it all.",
+    };
+    for (int i = 0; i < 4; i++) {
+        const char* line = pointsHelp[i];
+        label({8, 424 + i * 18.0f, 290, 16}, [line] { return std::string(line); })->visibleFn = onPointsTab;
+    }
+}
+
 static void buildUI(App& app) {
     using namespace ui;
     Widget& root = app.ui.root;
@@ -5923,12 +7900,15 @@ static void buildUI(App& app) {
 
     // Note window. Canvas2D draws inside its screen rect.
     // Added first so the control panel draws on top of it, as before.
-    app.noteWindow = content->add(panelFn([below](const Rect& p) {
+    app.noteWindow = content->add(panelFn([below, &app](const Rect& p) {
         Rect r = below(p);
-        return Rect{r.x + TRACK_PANEL_W, r.y, r.w - TRACK_PANEL_W, r.h};
+        const float inspector = app.animView ? ANIM_PANEL_W : 0.0f;
+        return Rect{r.x + TRACK_PANEL_W, r.y, r.w - TRACK_PANEL_W - inspector, r.h};
     }, {0, 0, 0}));
     app.noteWindow->kind  = Kind::Canvas;
     app.noteWindow->inset = 5.0f;
+
+    buildAnimInspector(app, content, below);
 
     // Track panel
     Widget* tracks = content->add(panelFn([below](const Rect& p) {
@@ -5999,6 +7979,17 @@ static void buildUI(App& app) {
     file->add(menuItem({0, 122, 150, 18}, "Export MIDI", [](Widget&) {
     export_midi("export.mid", gBeatOctCanvas.beatEvents, g_tempoMap);
 }));
+    // Latency: JACK's buffer size, and an offset for recorded takes
+    Widget* bufBox = file->add(textBox({0, 162, 150, 18}, "Buffer (frames):", &app.bufferText,
+                                       {}, false, {0.85f, 0.85f, 0.85f}));
+    bufBox->onCommit = [&app](Widget&) { app.commitBufferSize(); };
+    Widget* offBox = file->add(textBox({0, 202, 150, 18}, "Rec offset (ms):", &app.recOffsetText,
+                                       {}, false, {0.85f, 0.85f, 0.85f}));
+    offBox->onCommit = [&app](Widget&) { app.commitRecOffset(); };
+    Widget* latInfo = file->add(button({0, 222, 300, 18}, "", {}));   // read-only
+    latInfo->color = {0.20f, 0.20f, 0.22f};
+    latInfo->textColor = {0.8f, 0.8f, 0.8f};
+    latInfo->labelFn = [&app] { return app.latencyInfo(); };
 
     // Record: arms recording into armed audio tracks and of automation
     Widget* rec = menuBar->add(button({52, 2, 50, 18}, "Rec", [&app](Widget&) { app.toggleRecord(); }));
@@ -6031,6 +8022,21 @@ static void buildUI(App& app) {
         return app.chainOpen ? Color{0.22f, 0.36f, 0.50f} : Color{0.22f, 0.22f, 0.24f};
     };
 
+    // Words (lyrics) over the notes; w on a note types its word
+    Widget* wordsBtn = menuBar->add(button({532, 2, 100, 18}, "Show words",
+                                           [](Widget&) { gBeatOctCanvas.showWords = !gBeatOctCanvas.showWords; }));
+    wordsBtn->textColor = {1, 1, 1};
+    wordsBtn->colorFn = [] {
+        return gBeatOctCanvas.showWords ? Color{0.22f, 0.36f, 0.50f} : Color{0.22f, 0.22f, 0.24f};
+    };
+
+    Widget* animBtn = menuBar->add(button({638, 2, 90, 18}, "Animation",
+                                          [&app](Widget&) { app.animView = !app.animView; }));
+    animBtn->textColor = {1, 1, 1};
+    animBtn->colorFn = [&app] {
+        return app.animView ? Color{0.22f, 0.36f, 0.50f} : Color{0.22f, 0.22f, 0.24f};
+    };
+
     // ---- Control panel, left column ----
     // The slider is the tempo until the tempo lane has points; after that
     // this spot shows the lane's tempo at the playhead.
@@ -6053,13 +8059,8 @@ static void buildUI(App& app) {
     }));
  
     cw->add(textBox({140, 25, 120, 15}, "Jump size:", &g_settings.jump, [&app](Widget&) {
-        std::string tmp = g_settings.jump;
-        char* p = tmp.data();
-        bool noVal = false;
-        int num = getNum(p, noVal);
-        p += 1;
-        int den = getNum(p, noVal);
-        if (den != 0) app.engine.setJump((float)num / (float)den);
+        Ratio r;
+        if (parseJump(g_settings.jump.c_str(), r)) app.engine.setJump((float)r.num / (float)r.den);
     }));
     cw->add(textBox({140, 60, 120, 15}, "Split size:", &g_settings.split));
 
@@ -6164,6 +8165,7 @@ int main(int, char**)
     );
  
     SdlSession sdlSession{window};
+    SDL_StartTextInput();   // typed text arrives as SDL_TEXTINPUT, for text boxes and prompts
     VulkanRenderer renderer = VulkanRenderer(window);
  
     AudioEngine engine;
@@ -6181,7 +8183,10 @@ int main(int, char**)
     gBeatOctCanvas.engine = &engine;
     gBeatOctCanvas.applyTempo();
     App app(engine);
+    app.loadAudioSettings();
     buildUI(app);
+    // Text boxes measure their text for the caret, wrapping and shortening
+    app.ui.measure = [&renderer](const char* t, size_t n) { return renderer.textWidth(t, n, 15.0f); };
     g_tracks.reserve(MAX_TRACKS);
     for (int i = 0; i < 4; i++) app.addTrack(TrackType::Standard);
     app.addTrack(TrackType::Perc);
@@ -6189,6 +8194,7 @@ int main(int, char**)
     app.selectTrack(0);
  
     renderer.createSpectrogramPipeline();
+    gBeatOctCanvas.maxTextureSize = renderer.maxTextureSize();
  
     bool running = true;
     bool quitPrompt = false;   // "save before quitting?" is showing
@@ -6248,6 +8254,10 @@ int main(int, char**)
                 if (app.filePrompt.open) {
                     app.filePrompt.path += e.text.text;
                     app.filePrompt.confirmed.clear();
+                } else if (gBeatOctCanvas.wordEdit.active && !quitPrompt) {
+                    gBeatOctCanvas.wordEditText(e.text.text);
+                } else if (!quitPrompt) {
+                    app.ui.textInput(e.text.text);   // the focused text box, if any
                 }
                 break;
 
@@ -6309,6 +8319,16 @@ int main(int, char**)
                   break;
                 }
 
+                // While the word box is open it takes every key; text comes from SDL_TEXTINPUT
+                if (gBeatOctCanvas.wordEdit.active) {
+                  Canvas2D& c = gBeatOctCanvas;
+                  if (sym == SDLK_ESCAPE) c.wordEdit = {};
+                  else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) c.commitWordEdit();
+                  else if (sym == SDLK_TAB) c.commitWordEdit((e.key.keysym.mod & KMOD_SHIFT) ? -1 : 1);
+                  else if (sym == SDLK_BACKSPACE) c.wordEditBackspace();
+                  break;
+                }
+
                 // While the note gain box is open it takes every key
                 if (gBeatOctCanvas.gainEdit.active) {
                   if (sym == SDLK_ESCAPE) { gBeatOctCanvas.cancelGainEdit(); break; }
@@ -6350,6 +8370,23 @@ int main(int, char**)
                   break;
                 }
 
+                // Editing a text box: arrows, Home and End move its caret (Ctrl: by word)
+                if (app.ui.focused) {
+                    using Nav = ui::UI::Nav;
+                    const bool word = e.key.keysym.mod & KMOD_CTRL;
+                    bool took = false;
+                    switch (sym) {
+                        case SDLK_LEFT:  took = app.ui.navigate(word ? Nav::WordLeft : Nav::Left); break;
+                        case SDLK_RIGHT: took = app.ui.navigate(word ? Nav::WordRight : Nav::Right); break;
+                        case SDLK_UP:    took = app.ui.navigate(Nav::Up); break;
+                        case SDLK_DOWN:  took = app.ui.navigate(Nav::Down); break;
+                        case SDLK_HOME:  took = app.ui.navigate(Nav::Home); break;
+                        case SDLK_END:   took = app.ui.navigate(Nav::End); break;
+                        default: break;
+                    }
+                    if (took) break;
+                }
+
                 // Up / Down grow / shrink the perc or audio strip under the
                 // cursor; with Shift they move the current track instead.
                 // (Arrow keycodes don't fit in a char, so keep them away from
@@ -6365,9 +8402,7 @@ int main(int, char**)
                 }
 
                 // Typing into a text box shouldn't also trigger shortcuts
-                char typed = key;
-                if ((e.key.keysym.mod & KMOD_SHIFT) && typed >= 'a' && typed <= 'z') typed -= 'a' - 'A';
-                if (app.ui.keyDown(typed)) break;
+                if (app.ui.keyDown(key)) break;
  
                 keys.push_back(key);
                 if (hotkeyTrack(key) != -1) {
@@ -6380,6 +8415,10 @@ int main(int, char**)
                     app.toggleChain();
                 } else if (key == '\t') {
                     app.toggleAutomationMode();
+                } else if (key == ' ' && app.animView) {
+                    play_triggered_from_space = true;   // the note canvas, which handles it otherwise, isn't drawn
+                } else if (sym == SDLK_DELETE && app.animView) {
+                    app.animDelete();   // the selected key, or else the shape
                 }
                 break;
             }
@@ -6457,7 +8496,15 @@ int main(int, char**)
             tuner_triggered = false;
         }
 
-        if (app.pollRecording()) rerender = true;
+        if (app.pollRecording()) {
+            rerender = true;
+            gBeatOctCanvas.finishLiveSpectrogram(app.lastTakeFile);
+        } else if (app.recording && engine.recordingActive()) {
+            auto [x, n, pass] = app.livePass();
+            gBeatOctCanvas.updateLiveSpectrogram(renderer, x, n, pass, calc_time((float)engine.recordStartBeat()));
+        } else if (!app.recording && !app.finishingTake) {
+            gBeatOctCanvas.idleLiveSpectrogram();
+        }
 
         {   // reload patches whose Pd editor window was closed
             std::string before = engine.pd.status;
@@ -6469,8 +8516,16 @@ int main(int, char**)
             vst3::idle();
             if (vst3::editorsOpen() != wereOpen) rerender = true;   // Edit / Close buttons
         }
+        if (gBeatOctCanvas.pollSpectrogram(renderer)) {
+            rerender = true;
+            if (!gBeatOctCanvas.notice.empty()) {
+                engine.pd.status = gBeatOctCanvas.notice;
+                gBeatOctCanvas.notice.clear();
+            }
+        }
         engine.syncPluginControllers();   // so they show automated values
         if (app.pollAutomation()) rerender = true;
+        app.syncFaders();
  
         if (windowActive && rerender) {
             renderer.vertices.clear();
@@ -6487,12 +8542,22 @@ int main(int, char**)
             app.ui.draw(renderer, (float)dh);
  
             const ui::Rect& s = app.noteWindow->screen;
-            printf("nws: {%f, %f, %f, %f}\n", s.x, s.y, s.w, s.h);
             CurrentBox screenNw{ s.x, (float)dh - (s.y + s.h), s.x + s.w, (float)dh - s.y };
  
-            char* jump  = g_settings.jump.data();
-            char* split = g_settings.split.data();
-            gBeatOctCanvas.draw(renderer, screenNw, hover, click, keys, jump, split, dx, dy);
+            app.pruneRecordings();   // clips deleted by whatever happened since the last frame
+            if (app.animView) {
+                // The picture is a function of the playhead, so it moves with
+                // playback (redrawn at ~60 fps above) and follows seeking.
+                app.drawAnimView(renderer, screenNw, hover, click, keys, dx, dy);
+            } else {
+                char* jump  = g_settings.jump.data();
+                char* split = g_settings.split.data();
+                gBeatOctCanvas.draw(renderer, screenNw, hover, click, keys, jump, split, dx, dy);
+                if (!gBeatOctCanvas.notice.empty()) {
+                    engine.pd.status = gBeatOctCanvas.notice;
+                    gBeatOctCanvas.notice.clear();
+                }
+            }
             drawMargin(renderer, screenNw);
             renderer.nextLayer();
             app.ui.drawOverlay(renderer, (float)dh);   // dropdowns on top of everything
@@ -6545,6 +8610,7 @@ int main(int, char**)
         }
     }
  
+    app.pruneRecordings(false);   // undo history ends here
     engine.stop();
     return 0;
 }

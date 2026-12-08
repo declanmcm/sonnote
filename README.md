@@ -127,6 +127,13 @@ the cursor vertically.
   notes are the **perc strip** (one lane per perc track) and the **audio
   strip** (one lane per audio track).
 
+Text boxes: click to place the cursor; **Left / Right** move it (**Ctrl**: a
+word at a time), **Home / End** go to the start / end of the line, **Backspace**
+/ **Delete** remove the character before / after it. A box too narrow for its
+text grows and wraps while you edit it (**Up / Down** move between its lines);
+otherwise long text is cut short with `...`. **Enter**, **Esc** or clicking
+elsewhere finishes.
+
 ## Navigating
 
 | Action | How |
@@ -166,7 +173,7 @@ Standard track, the first Standard track).
 | **d** | Delete the closest note |
 | **f** | Pick the note up to move it: it follows the cursor's pitch, keeping its start and length. Click to put it down |
 | **l** | Change the note's length: picks up the nearer end; click to set the new end |
-| **j** | Transpose the note by the *Jump size* interval (e.g. `3/2`) |
+| **j** | Transpose the note by the *Jump size* interval (e.g. `3/2`, or `2` for an octave). With no valid Jump size it does nothing and says so |
 | **g** | Type a gain in dB for the note (or the selected notes), Enter to apply, Esc to cancel |
 | **1–9, 0** | Move the note to track 1–10 (Standard tracks only). This also selects that track |
 | **e** | Measure an interval (see below) |
@@ -243,6 +250,7 @@ interval to it is shown at the bottom left.
   between them into *Split size* equal parts (rhythm splits that notes snap
   to).
 - **x**: remove the rhythm split under the cursor.
+- Both also work over the animation view's keyframe strip (see *Animation*).
 - **BPM** slider: the tempo, until the Tempo lane has points (see *Global
   lanes*). After that this spot shows the tempo at the playhead.
 
@@ -297,6 +305,21 @@ In the perc strip, **left-click** in a lane to add a blip at the cursor's beat;
 Over a clip in the audio strip: **l** trims its nearer edge, **m** moves it
 (click to finish, Esc to cancel), **d** deletes it.
 
+**o** over a clip draws its spectrogram over the notes, lined up with the
+canvas: in time with where the clip plays (and as trimmed), and in pitch
+with the notes, so a sung or played pitch sits on the note it matches.
+It follows the clip when you move or trim it, and through zooming and
+panning. One clip at a time: **o** over the same clip, or anywhere off a
+clip, hides it. Long recordings take a moment to analyse (the status line
+says when it's ready).
+
+While recording, the input's spectrogram is drawn live in the same way,
+from where recording started (each pass round a loop starts it again).
+Each pitch appears once there's enough audio to measure it: treble almost
+at once, bass up to about a fifth of a second behind. Its brightness is on
+a fixed scale (−6 dBFS brightest); when you stop, it's replaced by the new
+clip's own spectrogram, scaled to the clip.
+
 ## Automation
 
 Press **Tab** (or the `Automation (Tab)` button) to switch the note window to
@@ -336,6 +359,180 @@ they keep their beats. This happens when you let go of the mouse. Clips also
 keep their start and end beats, but they aren't stretched, so a clip can end
 early if the tempo speeds up under it. MIDI export has the tempo too, with
 ramps as small steps.
+
+## Animation
+
+The `Animation` button (menu bar) swaps the note window for a **stage**, with
+a **keyframe strip** under it and an **inspector** on the right. Everything on
+the stage is worked out from the playhead, so playing, scrubbing, looping and
+seeking always show the right picture. **Space** plays / pauses here too.
+
+### Shapes
+
+- **Add:** `Tri`, `Square`, `Hex`, `Circle` or `Points` (a point shape, see
+  below) put a shape in the middle of the stage, starting at the playhead.
+  `Add demo shapes` adds a few examples.
+- **Select:** click a shape on the stage (the selected one is outlined in
+  yellow). **Drag** it to move it; this works while its x and y are numbers or
+  `key` (dragging a `key` property sets a keyframe at the playhead).
+- **Delete:** `Delete shape`, or **Delete** with no keyframe selected.
+- Later shapes draw on top of earlier ones.
+
+Each shape has these fields (the **Shape** tab):
+
+| Field | What it is |
+|---|---|
+| Name | Just a label |
+| Track | The track the score variables without a number follow (see below); empty for none |
+| x, y | Position of the shape's centre. The stage runs from y = −1 (bottom) to 1 (top), and x = −1.78 to 1.78 (left to right, at 16:9) |
+| Rotation | In radians, anticlockwise |
+| Scale | 1 is the shape's own size |
+| Opacity | 0 (invisible) to 1; values outside are clamped |
+| Start beat / End beat | The shape is on stage from Start up to (not including) End. Empty: always / never. Constant expressions like `4*8` are fine |
+| Colour | `#rrggbb`, `#rrggbbaa`, or `r g b` / `r g b a` from 0 to 1. Shows `mixed` when corners differ (leave it to keep them) |
+| Centre colour | The colour at the middle, blended out to the corners; empty for the corners' average. (Not for point shapes) |
+
+x, y, rotation, scale and opacity are **expressions**, re-evaluated every
+frame. A plain number is the simplest expression. A problem with an expression
+shows under the fields, and the old expression stays in use until it's fixed.
+
+### Expressions
+
+| | |
+|---|---|
+| Numbers | `3`, `0.25`, `.5`, `1e-3` |
+| Arithmetic | `+ - * / ^ %` (`^` is power, right-associative and tighter than a leading minus: `-2^2` is −4; `%` is a floored remainder: `-0.25 % 1` is 0.75) |
+| Implicit multiplication | a number straight before a name or `(`: `2beat`, `3(t + 1)`, `2pi` |
+| Comparisons | `== != < <= > >=`, giving 1 or 0 |
+| Logic | `&&` (and), `\|\|` (or), `!` (not); anything not 0 counts as true |
+| Choice | `cond ? a : b` |
+| Constants | `pi`, `tau` (2π), `e` |
+
+**Functions**
+
+| Function | Gives |
+|---|---|
+| `sin(x) cos(x) tan(x)` | Trigonometry, in radians |
+| `asin(x) acos(x) atan(x)` | Inverse trigonometry |
+| `atan2(y, x)` | The angle of the point (x, y) |
+| `sinh(x) cosh(x) tanh(x)` | Hyperbolic functions |
+| `exp(x)` | e to the power x |
+| `log(x) log2(x) log10(x)` | Natural, base 2 and base 10 logarithms |
+| `pow(x, y)` | x to the power y (same as `x ^ y`) |
+| `sqrt(x)` | Square root |
+| `abs(x)` | Absolute value |
+| `sign(x)` | −1, 0 or 1 |
+| `floor(x) ceil(x) round(x)` | Rounding down / up / to nearest |
+| `fract(x)` | The part after the point, `x - floor(x)` (so `fract(-0.25)` is 0.75) |
+| `mod(x, y)` | Floored remainder, like `%` |
+| `min(a, b) max(a, b)` | The smaller / larger |
+| `clamp(x, lo, hi)` | x kept between lo and hi |
+| `mix(a, b, f)` | a + (b − a)·f: f = 0 gives a, f = 1 gives b |
+| `step(edge, x)` | 0 below edge, 1 from it on |
+| `smoothstep(e0, e1, x)` | 0 below e0, 1 above e1, an S-curve between |
+| `noise(x)` | Smooth random wandering between −1 and 1; the same x always gives the same value |
+
+**Variables**
+
+| Variable | Meaning |
+|---|---|
+| `beat` (or `b`) | The playhead, in beats |
+| `t` (or `time`) | The playhead, in seconds |
+| `age` | Beats since the shape's Start beat |
+| `key` | The property's keyframes at this beat (see *Keyframes*) |
+| `i`, `n` | In a point shape's points: the point's number (0 to n − 1) and how many there are |
+| `ratio vel held since rel count` | The score (below) |
+
+Some examples:
+
+- `0.6 + 0.2*exp(-4*fract(beat))`: a pulse on every beat.
+- `beat < 8 ? 0 : 1`: jump at beat 8.
+- `key + 0.05*sin(tau*beat)`: wobble around the keyframes.
+- `0.3*noise(beat/2)`: drift about.
+
+### Following the score
+
+These variables read what a track is playing at the playhead:
+
+| Variable | Meaning |
+|---|---|
+| `ratio` | The note's pitch as a ratio of the reference frequency (frequency = Ref. Freq. × ratio). `log2(ratio)` is the pitch in octaves |
+| `vel` | Its velocity, 0 to 1 |
+| `held` | 1 while it sounds, 0 after |
+| `since` | Beats since it started |
+| `rel` | Beats since it stopped (0 while held) |
+| `count` | How many notes the track is sounding now |
+
+- **Which track:** on their own they follow the shape's **Track**. Add a
+  number for any track: `vel2`, `ratio3`, `held1` (tracks 1 to 32).
+- **Chords:** `vel2` is the **highest** note on track 2, `vel2;2` the next
+  one down, up to `;8` (`vel2;1` is the same as `vel2`). Without a track
+  number: `vel;2` on the shape's own track.
+- **When notes end:** each of these keeps its last note's values after the
+  note stops: `held` drops to 0 and `rel` counts up from 0. A rank is like a
+  voice of its own: `vel2;3` keeps its note once fewer than 3 notes sound, and
+  takes the next one the moment there are 3 again. So
+  `vel*exp(-3*rel)` fades out after each note, and `held ? 1 : 0.2` switches.
+- **Before a note has played** (on that track, at that rank) the values are
+  the first such note's `ratio` and `vel`, with `held` 0 and `since` / `rel`
+  1000000, so fades start at 0. An empty track gives `ratio` 1 and `vel` 0.
+- **Percussion** hits count as notes with no length (never `held`); hits at
+  the same beat count as a chord.
+- Notes without a pitch are ignored.
+
+### Keyframes
+
+- **Key** (next to a field) sets a keyframe at the playhead with the value
+  shown there; it's lit while there's one at the playhead. A field that was a
+  plain number becomes `key`, so it follows its keyframes from then on.
+- `key` gives the keyframes' curve: the first key's value before it, the last
+  key's after it, 0 with no keys. Use it inside any expression.
+- **The strip** shows the selected shape's keys, one row per property, over
+  the time it's on stage. Lines between keys show the ease: **smooth** (blue,
+  eases out and in), **linear** (grey), **hold** (orange: stays, then jumps).
+
+| On the strip | Action |
+|---|---|
+| **Click** | Move the playhead (snaps to beats and rhythm splits; **Shift**: exactly) |
+| **Click / drag a key** | Select it (the stage shows its pose) / move it |
+| **Right-click a key** | Change its ease: smooth → linear → hold |
+| **Delete** | Remove the selected key |
+| **s / x** | Add / remove rhythm splits, as over the notes |
+| **Wheel / Ctrl + wheel / right-drag** | Scroll / zoom / pan |
+
+The selected key's value and ease can also be set in the inspector. The strip
+shares its view with the note window: scrolling or zooming one moves the other,
+so switching views keeps your place, and it shows the same rhythm splits
+(with their notches).
+
+### Point shapes
+
+A point shape's outline is made of points joined in order, filled in. Its
+**Points** tab has:
+
+- **Points:** how many (3 to 2000).
+- **One formula in i:** `x(i)` and `y(i)` give point i (0 to n − 1), with `n`
+  the number of points. For example, a circle: `cos(tau*i/n)`, `sin(tau*i/n)`;
+  a star: `0.4*(1 - 0.5*(i % 2))*cos(tau*i/n)` and the same with `sin`.
+- **Each point its own** (10 points or fewer): an x and a y for each point.
+  Switching to it turns every point into a number where the formula put it;
+  points added later start where the formula would put them. More than 10
+  points switches back to the formula.
+
+Point expressions can use everything above (`beat`, `ratio1`, ...), so the
+outline itself can move with the music. The points are in the shape's own
+units: the Shape tab's x, y, rotation, scale and opacity act on the whole
+shape, and Colour is its fill.
+
+Outlines may cross themselves (a twisted circle making an 8, say). The **Fill**
+button picks what's inside: **nonzero** fills everything the outline wraps
+around, including where loops overlap; **even-odd** cuts out parts wrapped an
+even number of times (overlaps of two loops, the middle of a pentagram).
+
+### Saving
+
+The animation is saved in the project file. Older versions of Sonnote open
+the project without it.
 
 ## Files
 

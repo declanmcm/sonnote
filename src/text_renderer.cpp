@@ -142,7 +142,7 @@ void createVulkanBuffer(VkDevice device, VkPhysicalDevice physicalDevice, VkDevi
     vkGetBufferMemoryRequirements(device, buffer, &memReq);
 
     VkMemoryAllocateInfo allocInfo{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    allocInfo.allocationSize = size;
+    allocInfo.allocationSize = memReq.size;   // may be more than size (alignment)
     allocInfo.memoryTypeIndex = findMemoryType(physicalDevice, memReq.memoryTypeBits, properties);
 
     if (vkAllocateMemory(device, &allocInfo, nullptr, &bufferMemory) != VK_SUCCESS) {
@@ -793,6 +793,16 @@ void TextRenderer::createAtlasTexture(const VulkanDeviceContext& context, const 
 
 
 // --- Text Drawing Implementation (No changes needed here from previous response) ---
+
+float TextRenderer::textWidth(const char* text, size_t n, float scale) const {
+    float w = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        auto it = m_glyphMetrics.find(text[i]);
+        if (it == m_glyphMetrics.end()) it = m_glyphMetrics.find('?');
+        if (it != m_glyphMetrics.end()) w += it->second.advance * scale;
+    }
+    return w;
+}
 
 void TextRenderer::beginTextSubmission() {
     m_stagedVertices.clear();

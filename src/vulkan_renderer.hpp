@@ -24,15 +24,22 @@ struct Text {
     glm::vec4 colour;
 };
 
+// pos is in NDC. Leaving alpha out ({{x, y}, {r, g, b}}) makes it opaque.
 struct Vertex {
     float pos[2];
     float color[3];
+    float alpha = 1.0f;
 };
+
+// The rect vertex buffer's capacity; vertices past it are dropped.
+static constexpr size_t MAX_VERTICES = 100000;
 
 
 // Size (enough for a few quads)
+// The spectrogram quads drawn in a frame, at most
+static constexpr size_t MAX_SPECTRO_QUADS = 256;
 static constexpr VkDeviceSize TRANSIENT_QUAD_BUFFER_SIZE =
-    sizeof(Vertex) * 64;
+    sizeof(Vertex) * 6 * MAX_SPECTRO_QUADS;
 
 static std::vector<char> readFile(const std::string& filename) {
     std::ifstream file(filename, std::ios::ate | std::ios::binary);
@@ -52,6 +59,7 @@ public:
     void drawFrame(uint32_t canvasX, uint32_t canvasY, uint32_t canvasW, uint32_t canvasH);
 
     void addText(const char* text, float x, float y, float scale, const glm::vec4& colour);
+    float textWidth(const char* text, size_t n, float scale) const { return textRenderer.textWidth(text, n, scale); }
 
     // Start a new draw layer. Everything (rects AND text) added after this call
     // is drawn on top of everything added before it. Layers reset every frame.
@@ -59,6 +67,11 @@ public:
 
     std::vector<Vertex> vertices;
     std::vector<uint16_t> indices;
+
+    // One vertex in y-up window pixels. Three in a row make a triangle.
+    void addVertex(float x, float y, const glm::vec4& c) {
+        vertices.push_back({{normaliseX(x), normaliseY(y)}, {c.r, c.g, c.b}, c.a});
+    }
 
     void addRect(float x, float y, float w, float h, float r, float g, float b) {
         // Convert to NDC
@@ -191,6 +204,7 @@ public:
 
 
     void updateVertexData() {
+        if (vertices.size() > MAX_VERTICES) vertices.resize(MAX_VERTICES - MAX_VERTICES % 3);
         if (vertices.empty()) return;
         void* data;
         VkDeviceSize size = sizeof(Vertex) * vertices.size();
@@ -230,7 +244,28 @@ public:
     uint32_t getWindowHeight() const { return windowHeight; }
 
     void createSpectrogramPipeline(); // call after createRenderPass()
-    void uploadSpectrogramR8(const uint8_t* data, int w, int h);
+
+    // ---- Spectrogram textures ----
+    // One-channel images of w columns by h rows, row 0 at the bottom (v = 0).
+    // Each has an id, valid until destroySpectrogram(); call these between
+    // frames (drawFrame() leaves the GPU idle).
+    static constexpr int MAX_SPECTROGRAMS = 64;
+    int createSpectrogram(int w, int h);   // all zero (transparent); -1 if there's no room
+    // Columns [x, x + w) of every row; row r's bytes are at data + r * pitch
+    void updateSpectrogram(int id, int x, int w, const uint8_t* data, size_t pitch);
+    void destroySpectrogram(int id);
+    uint32_t maxTextureSize() const;
+
+    // Draws spectrogram `id` this frame, over the rects added so far and
+    // under the ones added after (call it at that point while drawing). The
+    // quad is in y-up window pixels; (u0, v0) is at (x0, y0) and (u1, v1)
+    // at (x1, y1). Later calls draw on top of earlier ones.
+    void drawSpectrogram(int id, float x0, float y0, float x1, float y1,
+                         float u0, float v0, float u1, float v1, float opacity) {
+        if (id < 0 || id >= (int)spectroTex.size() || !spectroTex[id].image) return;
+        if (spectroQuads.size() >= MAX_SPECTRO_QUADS) return;
+        spectroQuads.push_back({id, vertices.size(), x0, y0, x1, y1, u0, v0, u1, v1, opacity});
+    }
 
     void createTransientQuadBuffer()
     {
@@ -429,26 +464,41 @@ private:
     struct LayerStart { size_t vertex; size_t text; };
     std::vector<LayerStart> layerStarts;
 
-    // --- Spectrogram texture resources ---
-    VkImage spectroImage{};
-    VkDeviceMemory spectroMemory{};
-    VkImageView spectroView{};
+    // --- Spectrogram textures ---
     VkSampler spectroSampler{};
-
     VkDescriptorSetLayout spectroSetLayout{};
     VkDescriptorPool spectroDescPool{};
-    VkDescriptorSet spectroDescSet{};
-
     VkPipelineLayout spectroPipelineLayout{};
     VkPipeline spectroPipeline{};
+
+    struct SpectroTex {
+        VkImage image = VK_NULL_HANDLE;   // null: a free slot
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        int w = 0, h = 0;
+    };
+    std::vector<SpectroTex> spectroTex;   // by id
+
+    struct SpectroQuad {
+        int tex;
+        size_t mark;   // drawn after this many rect vertices
+        float x0, y0, x1, y1, u0, v0, u1, v1, opacity;
+    };
+    std::vector<SpectroQuad> spectroQuads;   // this frame's
+
+    // Host-visible staging for spectrogram uploads, grown as needed
+    VkBuffer spectroStaging = VK_NULL_HANDLE;
+    VkDeviceMemory spectroStagingMem = VK_NULL_HANDLE;
+    void* spectroStagingMapped = nullptr;
+    VkDeviceSize spectroStagingSize = 0;
+    void freeSpectroStaging();
 
     // Transient quad buffer
     VkBuffer transientQuadBuffer = VK_NULL_HANDLE;
     VkDeviceMemory transientQuadMemory = VK_NULL_HANDLE;
     void* transientQuadMapped = nullptr;
 
-    bool hasSpectrogram = false;
-    int spectroW = 0, spectroH = 0;
 
     float normaliseX(float x) {
       return (x / windowWidth) * 2.0f - 1.0f;
@@ -607,7 +657,7 @@ private:
     }
 
     void createVertexBuffer() {
-        VkDeviceSize bufferSize = sizeof(Vertex) * 100000; // can hold many rectangles
+        VkDeviceSize bufferSize = sizeof(Vertex) * MAX_VERTICES;
 
         VkBufferCreateInfo bufInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bufInfo.size = bufferSize;
@@ -741,9 +791,10 @@ private:
         bindingDesc.stride = sizeof(Vertex);
         bindingDesc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-        std::array<VkVertexInputAttributeDescription, 2> attribs{};
+        std::array<VkVertexInputAttributeDescription, 3> attribs{};
         attribs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, pos)};
         attribs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, color)};
+        attribs[2] = {2, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, alpha)};
 
         VkPipelineVertexInputStateCreateInfo vertexInput{};
         vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -775,9 +826,18 @@ private:
         VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
+        // Alpha blending: result = src.rgb * src.a + dst.rgb * (1 - src.a).
+        // Opaque vertices (alpha 1) draw exactly as they did without it.
         VkPipelineColorBlendAttachmentState colorBlendAttachment{};
         colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        colorBlendAttachment.blendEnable = VK_TRUE;
+        colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
         VkPipelineColorBlendStateCreateInfo colorBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         colorBlend.attachmentCount = 1;
         colorBlend.pAttachments = &colorBlendAttachment;

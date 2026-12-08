@@ -100,9 +100,11 @@ add_executable(app
   src/vulkan_renderer.cpp
   src/text_renderer.cpp
   src/parser.cpp
+  src/animation.cpp
   src/utils.cpp
   src/pd_host.cpp
   src/vst3_host.cpp
+  src/spectrogram.cpp
 )
 
 target_include_directories(app PRIVATE
@@ -144,3 +146,12 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(app PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -Wno-stringop-overflow -g)
 endif()
 
+
+# ---------- Expression parser tests ----------
+# cmake --build build --target parser_test && build/parser_test
+add_executable(parser_test EXCLUDE_FROM_ALL src/parser_test.cpp src/parser.cpp)
+add_executable(animation_test EXCLUDE_FROM_ALL src/animation_test.cpp src/animation.cpp src/parser.cpp)
+# cmake --build build --target spectrogram_test && build/spectrogram_test
+add_executable(spectrogram_test EXCLUDE_FROM_ALL src/spectrogram_test.cpp src/spectrogram.cpp)
+target_link_libraries(spectrogram_test PRIVATE fftw3f pthread)
+target_compile_options(spectrogram_test PRIVATE -O2)

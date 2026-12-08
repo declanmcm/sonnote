@@ -169,6 +169,9 @@ private:
         std::string canvas;    // "pd-<filename>", Pd's name for the patch window
         void* handle = nullptr;
         int dz = 0;            // $0 of the running patch, 0 = none
+        // Its receivers ("<$0>-note", ...), made when it loads so the audio
+        // thread doesn't format them
+        char rNote[24] = "", rGain[24] = "", rHit[24] = "", rIn[24] = "";
         bool gui = false;      // this instance's editor has been started
         bool resend = false;   // patch (re)loaded: send it every parameter
         std::array<Voice, VOICES> voices{};

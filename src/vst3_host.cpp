@@ -188,6 +188,8 @@ struct Plugin::Impl {
     bool instrument = false;
     double sampleRate = 48000.0;
     int maxBlock = 1024;
+    uint32_t tail = 0;   // getTailSamples(), asked on the main thread
+    void readTail() { tail = processor ? processor->getTailSamples() : 0; }
     ProcessSetup setup{};
 
     IPtr<PlugProvider>    provider;
@@ -205,7 +207,8 @@ struct Plugin::Impl {
     std::vector<Bus> ins, outs;
     std::vector<AudioBusBuffers> inBufs, outBufs;
 
-    EventList        events{512};
+    static constexpr int32 EVENTS = 512;   // events per block
+    EventList        events{EVENTS};
     ParameterChanges paramsIn, paramsOut;
     ProcessContext   context{};
 
@@ -235,7 +238,8 @@ struct Plugin::Impl {
     ::Window window = 0;
 
     // ---- Audio thread ----
-    void pushEvent(const Event& e) { events.addEvent(const_cast<Event&>(e)); }
+    // False when the block's event list is full (EVENTS) and the event is lost
+    bool pushEvent(const Event& e) { return events.addEvent(const_cast<Event&>(e)) == kResultTrue; }
 
     void sendNoteOff(int offset, Note& n) {
         Event e{};
@@ -247,8 +251,9 @@ struct Plugin::Impl {
         e.noteOff.velocity = 0.0f;
         e.noteOff.noteId = (int32)n.id;
         e.noteOff.tuning = 0.0f;
-        pushEvent(e);
-        n.active = false;
+        // A note-off that didn't fit stays owed: the note is still on in the
+        // plugin, and the next all-notes-off (pause, seek) ends it
+        if (pushEvent(e)) n.active = false;
     }
 
     // A channel (1-15, MIDI channels 2-16) for an MPE note: the next one
@@ -446,8 +451,22 @@ std::unique_ptr<Plugin> Plugin::load(const std::string& query, bool instrument,
         d->paramsIn.setMaxParameters(64);
     }
     d->paramsOut.setMaxParameters(64);
+    d->readTail();
 
-    return std::unique_ptr<Plugin>(new Plugin(std::move(d)));
+    auto plugin = std::unique_ptr<Plugin>(new Plugin(std::move(d)));
+    // A plugin's first blocks can be far slower than the rest (it allocates
+    // and fills tables). Run them here, before it's on the audio thread.
+    {
+        std::vector<float> silence(2 * (size_t)maxBlock, 0.0f);
+        float* l = silence.data();
+        float* r = l + maxBlock;
+        Transport idle;
+        for (int k = 0; k < 2; k++) {
+            plugin->process(l, r, l, r, maxBlock, idle);
+            std::fill(silence.begin(), silence.end(), 0.0f);
+        }
+    }
+    return plugin;
 }
 
 // ---- State: [u32 size][component state][u32 size][controller state] ----
@@ -495,6 +514,7 @@ bool Plugin::loadState(const std::vector<uint8_t>& in) {
         MemoryStream ks(ctrl.data(), (TSize)ctrl.size());
         d->controller->setState(&ks);
     }
+    d->readTail();   // e.g. a longer reverb decay
     return true;
 }
 
@@ -507,6 +527,7 @@ void Plugin::setOffline(bool offline) {
     d->processor->setupProcessing(d->setup);
     d->component->setActive(true);
     d->processor->setProcessing(true);
+    d->readTail();
 }
 
 void Plugin::setTuning(TuningMode m) { d->tuning = (int)m; }
@@ -671,8 +692,7 @@ void Plugin::noteOn(int offset, uint32_t id, float freq, float velocity) {
     e.noteOn.velocity = std::clamp(velocity, 0.0f, 1.0f);
     e.noteOn.length = 0;
     e.noteOn.noteId = (int32)id;
-    d->pushEvent(e);
-    *slot = {id, channel, pitch, true};
+    if (d->pushEvent(e)) *slot = {id, channel, pitch, true};
 }
 
 void Plugin::noteOff(int offset, uint32_t id) {
@@ -708,12 +728,19 @@ void Plugin::process(const float* inL, const float* inR, float* outL, float* out
     // Main input (effects); every other input stays silent
     for (size_t b = 0; b < p.ins.size(); b++) {
         auto& chans = p.ins[b].channels;
+        uint64 silent = 0;   // a bit per channel that's all zeros, so the plugin can skip work
         for (size_t c = 0; c < chans.size(); c++) {
             const float* src = (b == 0 && !p.instrument) ? (c == 0 ? inL : inR) : nullptr;
-            if (src) std::copy(src, src + n, chans[c].data());
-            else     std::fill_n(chans[c].data(), n, 0.0f);
+            bool zero = true;
+            if (src) {
+                std::copy(src, src + n, chans[c].data());
+                for (int i = 0; i < n && zero; i++) zero = src[i] == 0.0f;
+            } else {
+                std::fill_n(chans[c].data(), n, 0.0f);
+            }
+            if (zero && c < 64) silent |= (uint64)1 << c;
         }
-        p.inBufs[b].silenceFlags = 0;
+        p.inBufs[b].silenceFlags = silent;
     }
     for (auto& bus : p.outs)
         for (auto& ch : bus.channels) std::fill_n(ch.data(), n, 0.0f);
@@ -758,6 +785,14 @@ void Plugin::process(const float* inL, const float* inR, float* outL, float* out
         outR[i] += rr[i];
     }
 }
+
+bool Plugin::hasPendingInput() const {
+    Impl& p = *d;   // the SDK's getters aren't const
+    return p.events.getEventCount() > 0 || p.paramsIn.getParameterCount() > 0 ||
+           p.editRead.load(std::memory_order_relaxed) != p.editWrite.load(std::memory_order_acquire);
+}
+
+uint32_t Plugin::tailSamples() const { return d->tail; }
 
 // ======================================================
 // ======================== IDLE ========================

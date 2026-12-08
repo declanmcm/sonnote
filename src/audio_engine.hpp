@@ -99,6 +99,7 @@ struct Event {
     bool selected = false;
     bool finalEv = false;   // last tempo event; used by Canvas2D::accum_beats
     float gainDb = 0.0f;    // note gain in dB (g), sent to the note's Pd patch
+    std::string word;       // note start: the word / syllable sung on it (w)
     int profile;
     int type;
     uint32_t id;
@@ -128,14 +129,9 @@ struct Event {
         selected = false;
     }
 
-    Event(float b, const std::string& expr_string, int t) : beat(b), function(const_cast<char*>(expr_string.c_str())), height(1), type(t) {
-        //functionOld.register_symbol_table(table);
-        //if (!parser.compile(expr_string, functionOld)) {
-        //    throw std::runtime_error("Expression parse error: " + parser.error());
-        //}
-        //printf("functionOld value: %f\n", functionOld.value());
-        //function = ArithTree(const_cast<char*>(expr_string.c_str()));
-        printf("function value: %f\n", function.evaluate(0 ,0 ,0 ,0));
+    Event(float b, const std::string& expr_string, int t) : beat(b), function(expr_string), height(1), type(t) {
+        if (!function.expr.ok())
+            fprintf(stderr, "expression \"%s\": %s\n", expr_string.c_str(), function.expr.error().c_str());
         string_expr = expr_string;
         left = NULL;
         right = NULL;
@@ -150,24 +146,13 @@ struct Event {
     }
 
     void update_function(const std::string& expr_string) {
-        //functionOld.register_symbol_table(table);
-        //if (!parser.compile(expr_string, functionOld)) {
-        //    throw std::runtime_error("Expression parse error: " + parser.error());
-        //}
-        function = ArithTree(const_cast<char*>(expr_string.c_str()));
+        function = ArithTree(expr_string);
+        if (!function.expr.ok())
+            fprintf(stderr, "expression \"%s\": %s\n", expr_string.c_str(), function.expr.error().c_str());
         string_expr = expr_string;
     }
 
-    bool isConstant() {
-        for (int i = 0; i < (int)string_expr.length(); i++) {
-            if (string_expr[i] == 't' || string_expr[i] == 'b') {
-              printf("t or b found\n");
-              std::fflush(stdout);
-              return false;
-            }
-        }
-        return true;
-    }
+    bool isConstant() const { return function.isConstant(); }
 };
 
 void do_order(Event* current, Event*& previous);
@@ -180,8 +165,6 @@ float integrate_until(ArithTree* function, float t1, float y);
 class EventTree {
 public:
     void insert(Event* value) {
-        printf("enter insert\n");
-        std::fflush(stdout);
         root = insert(root, value);
         root->parent = nullptr;
         ordered = false;
@@ -361,7 +344,6 @@ private:
         updateHeight(node);
 
         int balance = balanceFactor(node);
-        printf("balance: %d\n", balance);
 
         if (balance > 1) {
           if (balanceFactor(node->left) < 0)
@@ -573,9 +555,11 @@ struct Clip {
     std::vector<float> peaks;
     void computePeaks() {
         peaks.assign((samples.size() + PEAK_BLOCK - 1) / PEAK_BLOCK, 0.0f);
-        for (size_t i = 0; i < samples.size(); i++) {
-            float a = samples[i] < 0 ? -samples[i] : samples[i];
-            if (a > peaks[i / PEAK_BLOCK]) peaks[i / PEAK_BLOCK] = a;
+        for (size_t b = 0; b < peaks.size(); b++) {
+            const size_t end = std::min(samples.size(), (b + 1) * (size_t)PEAK_BLOCK);
+            float m = 0.0f;
+            for (size_t i = b * PEAK_BLOCK; i < end; i++) m = std::max(m, std::fabs(samples[i]));
+            peaks[b] = m;
         }
     }
 };
@@ -600,6 +584,9 @@ struct AutoPoint {
 
 // Which of the track's plugins: the instrument, or the k-th effect (1-based)
 constexpr int AUTO_INSTRUMENT = 0;
+// Not a plugin: the lane is the track's gain (param 0). While it has points
+// it sets the track's gain in the mix in place of the fader.
+constexpr int AUTO_TRACK_GAIN = -3;
 
 struct AutoLane {
     int plugin = AUTO_INSTRUMENT;
@@ -638,6 +625,18 @@ constexpr float MASTER_MIN_DB = -48.0f;   // the lane's top is 0 dB, its bottom 
 inline float tempoFromValue(float v) { return TEMPO_MIN + v * (TEMPO_MAX - TEMPO_MIN); }
 inline float valueFromTempo(float bpm) { return (bpm - TEMPO_MIN) / (TEMPO_MAX - TEMPO_MIN); }
 inline float masterDbFromValue(float v) { return MASTER_MIN_DB * (1.0f - v); }
+
+// Track gain lanes span the fader's range: the bottom is silence (PdHost's
+// MIN_DB), the top +12 dB, linear in dB between. The bottom 1% is silent
+// too, so a fade drawn down to the floor really ends in silence.
+constexpr float TRACK_GAIN_MIN_DB = -60.0f, TRACK_GAIN_MAX_DB = 12.0f;
+inline float trackDbFromValue(float v) {
+    if (v <= 0.01f) return TRACK_GAIN_MIN_DB;
+    return TRACK_GAIN_MIN_DB + std::clamp(v, 0.0f, 1.0f) * (TRACK_GAIN_MAX_DB - TRACK_GAIN_MIN_DB);
+}
+inline float valueFromTrackDb(float db) {
+    return std::clamp((db - TRACK_GAIN_MIN_DB) / (TRACK_GAIN_MAX_DB - TRACK_GAIN_MIN_DB), 0.0f, 1.0f);
+}
 inline float valueFromMasterDb(float db) { return 1.0f - db / MASTER_MIN_DB; }
 inline float masterGainFromValue(float v) {
     return v <= 0.0f ? 0.0f : std::pow(10.0f, masterDbFromValue(v) / 20.0f);
@@ -776,6 +775,33 @@ public:
 
     bool start();          // start JACK
     void stop();           // stop JACK
+
+    // Threads that share the tracks' plugin processing with the audio
+    // thread. start() makes them through JACK, at its realtime priority;
+    // without JACK (offline use) they're ordinary threads. count < 0 picks
+    // one per spare physical core; 0 processes everything on the audio
+    // thread. Main thread; safe while JACK runs (they're swapped in and out
+    // under processMutex), but not while holding it, nor during an export.
+    void startWorkers(int count = -1);
+    struct Workers;
+    void stopWorkers();
+    int workerCount() const;
+    // Tracks whose plugins are asleep (silent), last block. Any thread.
+    std::atomic<int> sleepingTracks{0};
+
+    // ---- Latency (main thread) ----
+    // JACK's period in frames; 0 when JACK isn't running.
+    uint32_t bufferSize() const;
+    // Asks JACK (PipeWire) for a period of `frames`. Smaller means less
+    // latency but more risk of dropouts. PipeWire keeps it only while this
+    // client is connected. Returns false if it was refused. Takes effect
+    // asynchronously: bufferSize() may lag for a moment.
+    bool setBufferSize(uint32_t frames);
+    // Frames between a sound leaving the output port and the same moment
+    // coming back in on the input port, as JACK reports it (output +
+    // input latency). Doesn't include converter delay the driver doesn't
+    // report, which is what the user's record offset is for.
+    uint32_t roundTripLatency() const;
 
     // ================================
     // Control-thread API (safe to call)
@@ -940,6 +966,7 @@ private:
     // ---- Clip playback (audio thread) ----
     std::array<std::atomic<float>, MAX_TRACKS> trackGain;   // linear, the track's fader
     std::array<float, MAX_TRACKS> mixGain{};                // gain the mix last used (audio thread), for ramping
+    std::array<float, MAX_TRACKS> laneGain{};               // audio thread: from the track's gain lane; < 0 = no lane
     std::array<std::atomic<bool>, MAX_TRACKS> trackAudible; // false = bus left out of the mix
     std::array<std::atomic<bool>, MAX_TRACKS> trackMonitor; // live input goes through the track
     struct ClipVoice {
@@ -986,6 +1013,14 @@ private:
     void renderSegment(uint32_t pos, uint32_t len, const float* in,
                        bool clipsReadable);
     void fireDueEvents(uint32_t blockFrames, uint32_t offset);
+    void playEvent(Event* e, uint32_t blockFrames, uint32_t offset);
+    // Set whenever playback starts somewhere new (play, seek, a loop going
+    // back, a new event list): the next fireDueEvents() then skips what's
+    // already over before the playhead instead of playing it all at once,
+    // and starts only the notes and clips still sounding there.
+    bool catchingUp = true;
+    std::array<Event*, 1024> sounding{};   // catchUp() scratch
+    void catchUp(uint32_t blockFrames, uint32_t offset);
 
     // ---- VST3 plugins (audio thread reads them; changed under processMutex) ----
     struct TrackPlugins {
@@ -994,7 +1029,32 @@ private:
         vst3::TuningMode tuning = vst3::TuningMode::PerNote;
     };
     std::array<TrackPlugins, MAX_TRACKS> plugins;
-    std::vector<float> fxScratch;   // effect input, L then R
+    std::vector<float> fxScratch;   // per track: its effect input, L then R, MAX_BLOCK each
+
+    // Plugin chains of silent tracks sleep: once a track's input has been
+    // silent (no audio, notes, automation or edits) and its output below
+    // SILENT_PEAK for SLEEP_AFTER seconds (or the chain's reported tail, if
+    // longer), it isn't processed until something comes in again. The
+    // output test matters: plugins often report no tail even when they
+    // have one (reverbs, delays).
+    static constexpr float SILENT_PEAK = 1e-5f;   // -100 dB
+    static constexpr float SLEEP_AFTER = 2.0f;    // seconds
+    struct TrackRun {
+        uint64_t quietFrames = 0;    // since its input last had something in it
+        uint64_t silentFrames = 0;   // since its output was last above SILENT_PEAK
+        uint64_t costNs = 0;         // its chain's time last block, to start the slowest first
+    };
+    std::array<TrackRun, MAX_TRACKS> trackRun{};
+    void runChain(int track, uint32_t n, const vst3::Transport& tr);
+
+    // Worker threads that run tracks' plugin chains in parallel with the
+    // audio thread (realtime, like it, when JACK is). See startWorkers().
+    std::unique_ptr<Workers> workers;
+    std::atomic<int> audioPrio{-1};   // the JACK thread's realtime priority, -1 = not realtime
+    uint32_t audioPrioCheck = 0;
+public:
+    void noteAudioPriority();         // JACK callback only
+private:
     void instrumentsAllNotesOff(int offset);
 
     // Perc hits played on a VST3 instrument end after PERC_GATE seconds

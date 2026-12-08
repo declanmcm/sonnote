@@ -155,7 +155,7 @@ inline bool export_midi(const std::string& path,
             spans.push_back(sp);
         } else if (opt.includePerc && e->type == EV_PERC) {
             // Perc blips store their height as an octave value (C4 = octave 4).
-            double octave = e->function.evaluate(b, t, 0, 0);
+            double octave = e->function.evaluate(b, t);
             double c4 = 220.0 * std::pow(2.0, 3.0 / 12.0);
             double freq = c4 * std::pow(2.0, octave - 4.0);
             Span sp;

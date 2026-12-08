@@ -113,6 +113,13 @@ public:
     // Instruments ignore the input (in* may be null). n <= maxBlock.
     void process(const float* inL, const float* inR, float* outL, float* outR, int n,
                  const Transport& transport);
+    // Notes, parameter changes or edits from its window are waiting for the
+    // next process(): it must run even if its input is silent.
+    bool hasPendingInput() const;
+    // How long the plugin keeps sounding after its input goes silent, as it
+    // reports it (kept from the last load, state change or mode change).
+    // UINT32_MAX: it can sound forever (or says so).
+    uint32_t tailSamples() const;
 
     struct Impl;
 private:

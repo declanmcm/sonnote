@@ -76,6 +76,9 @@ public:
     void onResize(int w, int h);
 
     void beginTextSubmission(); // <-- MISSING DECLARATION FOR ERROR 
+    // Width of n characters at this scale (what addText advances by).
+    float textWidth(const char* text, size_t n, float scale) const;
+
     void addText(
         const std::string& text,
         float x, float y,
